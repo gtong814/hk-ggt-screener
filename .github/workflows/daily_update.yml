@@ -2,12 +2,11 @@ name: Daily HK GGT Screener Update (16:30 HKT)
 
 on:
   schedule:
-    # 週一至週五 UTC 08:30 = 香港時間 (HKT) 16:30
     - cron: '30 8 * * 1-5'
   workflow_dispatch:
     inputs:
       force_run:
-        description: '忽略港股假期檢查強制執行 (true/false)'
+        description: 'Ignore HK holiday check and force run (true/false)'
         required: false
         default: 'true'
 
@@ -32,17 +31,17 @@ jobs:
 
       - name: Fetch HK GGT & Compute Screener JSON
         env:
-          FORCE_RUN: ${{ github.event.inputs.force_run || 'false' }}
+          FORCE_RUN: ${{ inputs.force_run || 'false' }}
         run: python scripts/build_hk_ggt_data.py
 
-    - name: Commit and push updated JSON
+      - name: Commit and push updated JSON
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
           git add -f data/hk_ggt_data.json 2>/dev/null || true
           git add -f data/ggt_universe_cache.json 2>/dev/null || true
           if git diff --staged --quiet; then
-            echo "沒有新的 JSON 檔案可提交，跳過推送。"
+            echo "No new JSON changes to commit."
           else
             TZ='Asia/Hong_Kong' DATE_STR=$(date +'%Y-%m-%d %H:%M HKT')
             git commit -m "chore: update HK GGT screener data ($DATE_STR)"
