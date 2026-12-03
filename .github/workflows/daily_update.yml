@@ -35,13 +35,14 @@ jobs:
           FORCE_RUN: ${{ github.event.inputs.force_run || 'false' }}
         run: python scripts/build_hk_ggt_data.py
 
-      - name: Commit and push updated JSON
+    - name: Commit and push updated JSON
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
-          git add data/hk_ggt_data.json data/ggt_universe_cache.json
+          git add -f data/hk_ggt_data.json 2>/dev/null || true
+          git add -f data/ggt_universe_cache.json 2>/dev/null || true
           if git diff --staged --quiet; then
-            echo "數據無變動，跳過提交。"
+            echo "沒有新的 JSON 檔案可提交，跳過推送。"
           else
             TZ='Asia/Hong_Kong' DATE_STR=$(date +'%Y-%m-%d %H:%M HKT')
             git commit -m "chore: update HK GGT screener data ($DATE_STR)"
