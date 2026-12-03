@@ -1,0 +1,38 @@
+import json
+import akshare as ak
+
+
+def export_full_ggt_cache(output_file: str = "ggt_universe_cache.json") -> list[dict]:
+    df = ak.stock_hk_ggt_components_em()
+    code_col = "代码" if "代码" in df.columns else df.columns[1]
+    name_col = "名称" if "名称" in df.columns else df.columns[2]
+
+    universe: list[dict] = []
+    seen: set[str] = set()
+
+    for _, row in df.iterrows():
+        digits = "".join(ch for ch in str(row[code_col]) if ch.isdigit())
+        if not digits:
+            continue
+        yf_code = f"{int(digits):04d}.HK"
+        if yf_code in seen:
+            continue
+        seen.add(yf_code)
+        universe.append({
+            "code": yf_code,
+            "raw_code": digits.zfill(5),
+            "name": str(row[name_col]).strip(),
+        })
+
+    if not universe:
+        raise RuntimeError("未能取得任何港股通成分股，請檢查網路或介面狀態。")
+
+    with open(output_file, "w", encoding="utf-8") as f:
+        json.dump(universe, f, ensure_ascii=False, indent=2)
+
+    print(f"成功匯出 {len(universe)} 隻港股通標的至 {output_file}")
+    return universe
+
+
+if __name__ == "__main__":
+    export_full_ggt_cache()
