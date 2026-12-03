@@ -1,394 +1,1763 @@
-import json
-import os
-import time
-from datetime import datetime
-from pathlib import Path
-from zoneinfo import ZoneInfo
+<!DOCTYPE html>
+<html lang="zh-HK" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HKQuant 港股通量化選股終端 | HKEX Stock Connect Screener</title>
+  <!-- Tailwind CSS CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Chart.js 4 CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+  <!-- Google Fonts: Inter, Noto Sans TC, JetBrains Mono -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Noto+Sans+TC:wght@400;500;600;700&display=swap" rel="stylesheet" />
 
-import akshare as ak
-import exchange_calendars as xcals
-import numpy as np
-import pandas as pd
-import yfinance as yf
-
-HKT = ZoneInfo("Asia/Hong_Kong")
-DATA_DIR = Path("data")
-DATA_DIR.mkdir(parents=True, exist_ok=True)
-CACHE_PATH = DATA_DIR / "ggt_universe_cache.json"
-OUTPUT_PATH = DATA_DIR / "hk_ggt_data.json"
-
-# 代表性港股板塊追蹤標的（用於穩定計算 RRG，避免對 500+ 隻股份逐一呼叫 yfinance .info 被封鎖）
-SECTOR_PROXIES = {
-    "科技互聯網": ["0700.HK", "9988.HK", "3690.HK", "1810.HK", "9618.HK", "9888.HK"],
-    "內銀金融": ["0939.HK", "1398.HK", "3988.HK", "2318.HK", "1299.HK", "0388.HK"],
-    "黃金有色": ["2899.HK", "1818.HK", "1787.HK", "3993.HK", "1378.HK"],
-    "半導體AI": ["0981.HK", "1347.HK", "0020.HK", "9880.HK"],
-    "新能源車": ["1211.HK", "2015.HK", "9868.HK", "0175.HK", "9863.HK"],
-    "高息電訊能源": ["0941.HK", "0883.HK", "0857.HK", "1088.HK", "0728.HK"],
-    "醫藥生物": ["1177.HK", "2269.HK", "1801.HK", "6160.HK", "1093.HK"],
-    "消費內需": ["9992.HK", "2020.HK", "9633.HK", "0291.HK", "1929.HK"],
-}
-
-
-def is_hk_trading_day() -> bool:
-    if os.getenv("FORCE_RUN", "false").lower() == "true":
-        return True
-    cal = xcals.get_calendar("XHKG")
-    today_hkt = pd.Timestamp(datetime.now(HKT).date())
-    return bool(cal.is_session(today_hkt))
-
-
-def to_yf_ticker(code: str) -> str:
-    digits = "".join(ch for ch in str(code) if ch.isdigit())
-    return f"{int(digits):04d}.HK"
-
-
-def fetch_ggt_universe() -> list[dict]:
-    """取得全量港股通成分股名單，失敗時自動降級使用本地快取。"""
-    try:
-        df = ak.stock_hk_ggt_components_em()
-        code_col = "代码" if "代码" in df.columns else df.columns[1]
-        name_col = "名称" if "名称" in df.columns else df.columns[2]
-
-        universe = []
-        seen = set()
-        for _, row in df.iterrows():
-            yf_code = to_yf_ticker(row[code_col])
-            if yf_code in seen:
-                continue
-            seen.add(yf_code)
-            universe.append({
-                "code": yf_code,
-                "raw_code": str(row[code_col]).zfill(5),
-                "name": str(row[name_col]).strip(),
-            })
-
-        if len(universe) >= 300:
-            CACHE_PATH.write_text(
-                json.dumps(universe, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            print(f"成功從 AKShare 取得 {len(universe)} 隻港股通標的並更新快取。")
-            return universe
-    except Exception as exc:
-        print(f"AKShare 港股通名單抓取失敗 ({exc})，改用本地快取...")
-
-    if CACHE_PATH.exists():
-        cached = json.loads(CACHE_PATH.read_text(encoding="utf-8"))
-        print(f"已從快取載入 {len(cached)} 隻港股通標的。")
-        return cached
-
-    raise RuntimeError("無法取得港股通名單，且本地無快取檔案。")
-
-
-def download_ohlcv_batches(tickers: list[str], batch_size: int = 80) -> dict[str, pd.DataFrame]:
-    """分批下載日線 OHLCV，避免 Yahoo Finance 限流。"""
-    data_map: dict[str, pd.DataFrame] = {}
-    for i in range(0, len(tickers), batch_size):
-        batch = tickers[i : i + batch_size]
-        print(f"下載行情批次 {i // batch_size + 1}/{(len(tickers) - 1) // batch_size + 1} ({len(batch)} 隻)...")
-        try:
-            raw = yf.download(
-                tickers=batch,
-                period="15mo",
-                interval="1d",
-                group_by="ticker",
-                auto_adjust=True,
-                threads=True,
-                progress=False,
-            )
-        except Exception as exc:
-            print(f"批次下載異常: {exc}")
-            continue
-
-        if raw.empty:
-            continue
-
-        if isinstance(raw.columns, pd.MultiIndex):
-            top_levels = set(raw.columns.get_level_values(0))
-            for t in batch:
-                if t in top_levels:
-                    sub = raw[t].dropna(subset=["Close"])
-                    if len(sub) >= 60:
-                        data_map[t] = sub
-        elif len(batch) == 1:
-            sub = raw.dropna(subset=["Close"])
-            if len(sub) >= 60:
-                data_map[batch[0]] = sub
-
-        time.sleep(1.0)
-    return data_map
-
-
-def fetch_southbound_flow_30d() -> list[dict]:
-    """抓取最近 30 個交易日南向資金淨流入（億港元），失敗時回傳空列表。"""
-    try:
-        df = ak.stock_hsgt_hist_em(symbol="南向资金")
-        date_col = [c for c in df.columns if "日期" in c][0]
-        net_col = [c for c in df.columns if "净买额" in c or "净流入" in c][0]
-        tail = df.dropna(subset=[net_col]).tail(30)
-        return [
-            {"date": str(r[date_col])[:10], "net_bn_hkd": round(float(r[net_col]), 2)}
-            for _, r in tail.iterrows()
-        ]
-    except Exception as exc:
-        print(f"南向資金抓取略過 ({exc})")
-        return []
-
-
-def compute_rrg(data_map: dict[str, pd.DataFrame], bench_close: pd.Series) -> list[dict]:
-    """計算各板塊相對於恒指的 JdK 風格 RRG 軌跡（最近 8 週）。"""
-    bench_w = bench_close.resample("W-FRI").last().dropna()
-    rrg_list = []
-
-    for sector, members in SECTOR_PROXIES.items():
-        series_list = [data_map[m]["Close"].pct_change() for m in members if m in data_map]
-        if not series_list:
-            continue
-        ew_ret = pd.concat(series_list, axis=1).mean(axis=1).fillna(0)
-        sec_idx = (1 + ew_ret).cumprod() * 100
-        sec_w = sec_idx.resample("W-FRI").last().dropna()
-
-        aligned = pd.concat([sec_w.rename("sec"), bench_w.rename("bench")], axis=1).dropna()
-        if len(aligned) < 25:
-            continue
-
-        rs_raw = 100 * (aligned["sec"] / aligned["bench"])
-        rs_mean = rs_raw.rolling(10).mean()
-        rs_std = rs_raw.rolling(10).std().replace(0, np.nan)
-        rs_ratio = (100 + ((rs_raw - rs_mean) / rs_std) * 2.5).dropna()
-
-        roc = rs_ratio.pct_change(1) * 100
-        roc_mean = roc.rolling(10).mean()
-        roc_std = roc.rolling(10).std().replace(0, np.nan)
-        rs_mom = (100 + ((roc - roc_mean) / roc_std) * 2.5).dropna()
-
-        tail_idx = rs_ratio.index.intersection(rs_mom.index)[-8:]
-        if len(tail_idx) < 4:
-            continue
-
-        trail = [
-            {
-                "date": d.strftime("%Y-%m-%d"),
-                "rs_ratio": round(float(rs_ratio.loc[d]), 2),
-                "rs_momentum": round(float(rs_mom.loc[d]), 2),
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'Noto Sans TC', 'system-ui', 'sans-serif'],
+            mono: ['JetBrains Mono', 'monospace'],
+          },
+          colors: {
+            terminal: {
+              bg: '#0b0f19',
+              card: '#111827',
+              cardHover: '#162032',
+              border: '#1f2937',
             }
-            for d in tail_idx
-        ]
-        latest = trail[-1]
-        quad = (
-            "Leading" if latest["rs_ratio"] >= 100 and latest["rs_momentum"] >= 100
-            else "Weakening" if latest["rs_ratio"] >= 100
-            else "Improving" if latest["rs_momentum"] >= 100
-            else "Lagging"
-        )
-        rrg_list.append({
-            "sector": sector,
-            "quadrant": quad,
-            "rs_ratio": latest["rs_ratio"],
-            "rs_momentum": latest["rs_momentum"],
-            "trail": trail,
-        })
-    return rrg_list
-
-
-def main():
-    if not is_hk_trading_day():
-        print("今日非港股交易日，跳過更新。")
-        return
-
-    universe = fetch_ggt_universe()
-    code_to_name = {u["code"]: u["name"] for u in universe}
-
-    # 同步加入指數與板塊代表股
-    index_tickers = ["^HSI", "3033.HK"]
-    proxy_tickers = [t for lst in SECTOR_PROXIES.values() for t in lst]
-    all_tickers = sorted(set([u["code"] for u in universe] + index_tickers + proxy_tickers))
-
-    data_map = download_ohlcv_batches(all_tickers, batch_size=80)
-    if "^HSI" not in data_map:
-        raise RuntimeError("無法取得恒生指數 (^HSI) 行情數據。")
-
-    # 建立全量港股通收市價矩陣（用於 StockBee 市場寬度與組內 RS 排名）
-    ggt_codes = [u["code"] for u in universe if u["code"] in data_map]
-    close_df = pd.concat({c: data_map[c]["Close"] for c in ggt_codes}, axis=1).sort_index()
-    pct_df = close_df.pct_change()
-    sma40_df = close_df.rolling(40).mean()
-
-    # 1. StockBee 風格港股通市場寬度（過去 15 個交易日）
-    up_4 = (pct_df >= 0.04).sum(axis=1)
-    down_4 = (pct_df <= -0.04).sum(axis=1)
-    ratio_5d = up_4.rolling(5).sum() / down_4.rolling(5).sum().replace(0, 1)
-    ratio_10d = up_4.rolling(10).sum() / down_4.rolling(10).sum().replace(0, 1)
-    above_sma40 = (close_df > sma40_df).sum(axis=1)
-    valid_cnt = close_df.notna().sum(axis=1).replace(0, 1)
-    t2108 = (above_sma40 / valid_cnt) * 100
-
-    breadth_dates = close_df.index[-15:]
-    breadth_history = [
-        {
-            "date": d.strftime("%Y-%m-%d"),
-            "up_4pct": int(up_4.loc[d]),
-            "down_4pct": int(down_4.loc[d]),
-            "ratio_5d": round(float(ratio_5d.loc[d]), 2),
-            "ratio_10d": round(float(ratio_10d.loc[d]), 2),
-            "t2108": round(float(t2108.loc[d]), 1),
+          }
         }
-        for d in reversed(breadth_dates)
-    ]
+      }
+    };
+  </script>
 
-    # 2. IBD 風格加權 RS 評分 (1-99 百分位)
-    def safe_ret(df: pd.DataFrame, periods: int) -> pd.Series:
-        if len(df) <= periods:
-            return pd.Series(0.0, index=df.columns)
-        return (df.iloc[-1] / df.iloc[-1 - periods] - 1).fillna(0.0)
+  <style>
+    :root {
+      --up-color: #10b981;
+      --down-color: #ef4444;
+      --up-bg: rgba(16, 185, 129, 0.14);
+      --down-bg: rgba(239, 68, 68, 0.14);
+      --up-border: rgba(16, 185, 129, 0.35);
+      --down-border: rgba(239, 68, 68, 0.35);
+    }
+    html.cn-colors {
+      --up-color: #ef4444;
+      --down-color: #10b981;
+      --up-bg: rgba(239, 68, 68, 0.14);
+      --down-bg: rgba(16, 185, 129, 0.14);
+      --up-border: rgba(239, 68, 68, 0.35);
+      --down-border: rgba(16, 185, 129, 0.35);
+    }
+    body {
+      background-color: #0b0f19;
+      color: #f3f4f6;
+      font-family: 'Inter', 'Noto Sans TC', sans-serif;
+      overflow-x: hidden;
+    }
+    .num {
+      font-family: 'JetBrains Mono', monospace;
+      font-variant-numeric: tabular-nums;
+    }
+    .text-up { color: var(--up-color); }
+    .text-down { color: var(--down-color); }
+    .bg-up-soft { background-color: var(--up-bg); border-color: var(--up-border); }
+    .bg-down-soft { background-color: var(--down-bg); border-color: var(--down-border); }
+    .bg-up-solid { background-color: var(--up-color); }
+    .bg-down-solid { background-color: var(--down-color); }
 
-    rs_raw_score = (
-        0.40 * safe_ret(close_df, 63)
-        + 0.20 * safe_ret(close_df, 126)
-        + 0.20 * safe_ret(close_df, 189)
-        + 0.20 * safe_ret(close_df, 252)
-    )
-    rs_percentile = (rs_raw_score.rank(pct=True) * 98 + 1).round().astype(int)
+    /* Custom Scrollbar */
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: #0b0f19; }
+    ::-webkit-scrollbar-thumb { background: #374151; border-radius: 3px; }
+    ::-webkit-scrollbar-thumb:hover { background: #4b5563; }
 
-    # 反查所屬板塊標籤
-    ticker_to_sector = {}
-    for sec, members in SECTOR_PROXIES.items():
-        for m in members:
-            ticker_to_sector[m] = sec
+    input[type="range"] { accent-color: #3b82f6; }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col antialiased selection:bg-blue-500/30">
 
-    # 3. 逐隻計算 Minervini 8 點檢核與關鍵指標
-    stocks_out = []
-    for code in ggt_codes:
-        df = data_map[code]
-        close = df["Close"]
-        vol = df["Volume"]
+  <!-- ==================== PERSISTENT TOP HEADER ==================== -->
+  <header class="sticky top-0 z-40 bg-[#0b0f19]/95 backdrop-blur-md border-b border-gray-800">
+    <!-- Row 1: Brand + Status Badge + Actions -->
+    <div class="max-w-[1600px] mx-auto px-3 sm:px-5 py-2.5 flex flex-wrap items-center justify-between gap-3">
+      <!-- Brand & Live/Demo Status -->
+      <div class="flex flex-wrap items-center gap-2.5">
+        <div class="w-8 h-8 rounded-lg bg-gradient-to-br from-blue-500 to-indigo-600 flex items-center justify-center shadow-lg shadow-blue-500/20 shrink-0">
+          <svg class="w-4 h-4 text-white" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M3 17l6-6 4 4 8-8M14 7h7v7" />
+          </svg>
+        </div>
+        <div>
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="font-bold text-sm sm:text-base tracking-tight text-white">HKQuant 港股通量化終端</span>
+            <span id="dataStatusBadge" class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-gray-800 text-gray-300 border border-gray-700">
+              <span class="w-2 h-2 rounded-full bg-gray-400"></span>
+              正在載入數據...
+            </span>
+          </div>
+          <p class="text-[11px] text-gray-400 hidden sm:block">港股通全量覆蓋 · 每日 16:30 HKT 收市自動更新 · Minervini / StockBee / RRG</p>
+        </div>
+      </div>
 
-        last_close = float(close.iloc[-1])
-        prev_close = float(close.iloc[-2]) if len(close) >= 2 else last_close
-        chg_1d = ((last_close / prev_close) - 1) * 100 if prev_close > 0 else 0.0
+      <!-- Right Controls: Local JSON Import + Color Scheme Toggle -->
+      <div class="flex items-center gap-2">
+        <input type="file" id="jsonFileInput" accept=".json" class="hidden" onchange="handleLocalJsonUpload(event)" />
+        <button onclick="document.getElementById('jsonFileInput').click()" title="從本機載入 hk_ggt_data.json 測試"
+          class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-gray-900 hover:bg-gray-800 border border-gray-700 text-xs text-gray-200 transition">
+          <svg class="w-3.5 h-3.5 text-blue-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2M12 4v12m0-12l-4 4m4-4l4 4" />
+          </svg>
+          <span>載入 JSON</span>
+        </button>
 
-        sma50 = float(close.rolling(50).mean().iloc[-1])
-        sma150 = float(close.rolling(150).mean().iloc[-1]) if len(close) >= 150 else np.nan
-        sma200_ser = close.rolling(200).mean()
-        sma200 = float(sma200_ser.iloc[-1]) if len(close) >= 200 else np.nan
-        sma200_20d = float(sma200_ser.iloc[-21]) if len(close) >= 221 else np.nan
+        <button id="colorModeToggle" onclick="toggleColorMode()" title="切換漲跌顏色習慣"
+          class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-gray-900 hover:bg-gray-800 border border-gray-700 text-xs text-gray-200 transition">
+          <span class="w-2 h-2 rounded-full bg-up-solid"></span>
+          <span id="colorModeLabel">綠升紅跌 (港美)</span>
+        </button>
+      </div>
+    </div>
 
-        high_52w = float(close.tail(252).max())
-        low_52w = float(close.tail(252).min())
-        dist_high_pct = ((last_close / high_52w) - 1) * 100 if high_52w > 0 else 0.0
-        dist_low_pct = ((last_close / low_52w) - 1) * 100 if low_52w > 0 else 0.0
+    <!-- Row 2: 5 Core Navigation Tabs -->
+    <nav class="max-w-[1600px] mx-auto px-3 sm:px-5 flex items-center gap-1 overflow-x-auto border-t border-gray-800/70">
+      <button onclick="switchTab('overview')" data-tab="overview" class="nav-tab px-3.5 py-2.5 text-xs sm:text-sm font-medium border-b-2 transition whitespace-nowrap flex items-center gap-1.5">
+        <span>📊</span> 每日總覽
+      </button>
+      <button onclick="switchTab('screener')" data-tab="screener" class="nav-tab px-3.5 py-2.5 text-xs sm:text-sm font-medium border-b-2 transition whitespace-nowrap flex items-center gap-1.5">
+        <span>🔍</span> 港股通選股器 <span id="navUniverseCount" class="px-1.5 py-0.2 rounded-full text-[10px] bg-gray-800 text-gray-300 num">0</span>
+      </button>
+      <button onclick="switchTab('breadth')" data-tab="breadth" class="nav-tab px-3.5 py-2.5 text-xs sm:text-sm font-medium border-b-2 transition whitespace-nowrap flex items-center gap-1.5">
+        <span>📈</span> 市場寬度
+      </button>
+      <button onclick="switchTab('rrg')" data-tab="rrg" class="nav-tab px-3.5 py-2.5 text-xs sm:text-sm font-medium border-b-2 transition whitespace-nowrap flex items-center gap-1.5">
+        <span>🔄</span> 板塊輪動 (RRG)
+      </button>
+      <button onclick="switchTab('watchlist')" data-tab="watchlist" class="nav-tab px-3.5 py-2.5 text-xs sm:text-sm font-medium border-b-2 transition whitespace-nowrap flex items-center gap-1.5">
+        <span>⭐</span> 自選股與筆記 <span id="watchlistCountBadge" class="px-1.5 py-0.2 rounded-full text-[10px] bg-blue-500/20 text-blue-400 num">0</span>
+      </button>
+    </nav>
+  </header>
 
-        avg_vol_20 = float(vol.tail(20).mean())
-        last_vol = float(vol.iloc[-1])
-        rvol = last_vol / avg_vol_20 if avg_vol_20 > 0 else 0.0
-        turnover_m = (last_close * last_vol) / 1e6  # 百萬港元
-        rs_rating = int(rs_percentile.get(code, 50))
+  <!-- ==================== MAIN CONTENT ==================== -->
+  <main class="flex-1 max-w-[1600px] w-full mx-auto px-3 sm:px-5 py-5">
 
-        # Minervini 8 點趨勢模板
-        m_checks = {
-            "price_above_150_200": bool(not np.isnan(sma200) and last_close > sma150 and last_close > sma200),
-            "sma150_above_200": bool(not np.isnan(sma200) and sma150 > sma200),
-            "sma200_uptrend": bool(not np.isnan(sma200_20d) and sma200 > sma200_20d),
-            "sma50_above_150_200": bool(not np.isnan(sma200) and sma50 > sma150 and sma50 > sma200),
-            "price_above_50": bool(last_close > sma50),
-            "above_52w_low_30pct": bool(dist_low_pct >= 30.0),
-            "within_52w_high_25pct": bool(dist_high_pct >= -25.0),
-            "rs_above_70": bool(rs_rating >= 70),
-        }
-        minervini_score = sum(m_checks.values())
-        minervini_pass = minervini_score == 8
-        high_20d = float(close.tail(21).iloc[:-1].max()) if len(close) >= 21 else last_close
-        vol_breakout = bool(chg_1d >= 3.5 and rvol >= 1.5 and last_close >= high_20d * 0.98)
+    <!-- ==================== TAB 1: OVERVIEW (每日總覽) ==================== -->
+    <section id="tab-overview" class="tab-panel space-y-5">
+      <!-- Top Row: Market Exposure Gauge + 4 Interactive Strategy KPI Cards -->
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <!-- Market Exposure Card -->
+        <div class="lg:col-span-5 bg-terminal-card border border-terminal-border rounded-xl p-5 flex flex-col justify-between">
+          <div class="flex items-start justify-between gap-2">
+            <div>
+              <div class="text-xs text-gray-400 uppercase tracking-wider font-medium">大市風險敞口儀表板 · Market Exposure</div>
+              <div class="flex items-center gap-2 mt-1">
+                <h2 id="exposureRegimeText" class="text-lg sm:text-xl font-bold text-white">--</h2>
+                <span id="tradeDatePill" class="px-2 py-0.5 rounded-full text-[10px] bg-gray-800 text-gray-300 border border-gray-700 num">--</span>
+              </div>
+            </div>
+            <div class="text-right">
+              <div class="text-[11px] text-gray-400">恒生指數 (^HSI)</div>
+              <div id="hsiCloseText" class="num text-base font-bold text-white">--</div>
+            </div>
+          </div>
 
-        stage = (
-            "Stage 2" if (not np.isnan(sma150) and last_close > sma150 and sma50 > sma150)
-            else "Stage 4" if (not np.isnan(sma150) and last_close < sma150 and sma50 < sma150)
-            else "Stage 1/3"
-        )
+          <div class="flex flex-col sm:flex-row items-center gap-5 my-3">
+            <div class="relative w-44 h-28 shrink-0">
+              <canvas id="exposureGaugeCanvas"></canvas>
+              <div class="absolute bottom-1 inset-x-0 text-center pointer-events-none">
+                <div id="exposureScoreText" class="num text-2xl font-bold text-white">--</div>
+                <div class="text-[10px] text-gray-400">風險敞口評分 (0-100)</div>
+              </div>
+            </div>
+            <div class="flex-1 w-full space-y-2.5 text-xs">
+              <div class="flex items-center justify-between py-1.5 border-b border-gray-800">
+                <span class="text-gray-400">恒指 &gt; 50日線 (50MA)</span>
+                <span id="hsi50Pill" class="px-2 py-0.5 rounded-full text-[11px] font-semibold border">--</span>
+              </div>
+              <div class="flex items-center justify-between py-1.5 border-b border-gray-800">
+                <span class="text-gray-400">恒指 &gt; 200日線 (200MA)</span>
+                <span id="hsi200Pill" class="px-2 py-0.5 rounded-full text-[11px] font-semibold border">--</span>
+              </div>
+              <div class="flex items-center justify-between py-1">
+                <span class="text-gray-400">最新港股通 T2108 (&gt;40MA)</span>
+                <span id="overviewT2108Text" class="num font-semibold text-white">--</span>
+              </div>
+            </div>
+          </div>
+        </div>
 
-        # 保留最近 60 日簡化 K 線供詳情抽屜繪圖
-        tail_60 = df.tail(60)
-        stocks_out.append({
-            "code": code,
-            "name": code_to_name.get(code, code),
-            "sector": ticker_to_sector.get(code, "港股通綜合"),
-            "price": round(last_close, 2),
-            "chg_1d": round(chg_1d, 2),
-            "rs_rating": rs_rating,
-            "rvol": round(rvol, 2),
-            "turnover_m_hkd": round(turnover_m, 1),
-            "sma50": round(sma50, 2) if not np.isnan(sma50) else None,
-            "sma150": round(sma150, 2) if not np.isnan(sma150) else None,
-            "sma200": round(sma200, 2) if not np.isnan(sma200) else None,
-            "dist_high_pct": round(dist_high_pct, 1),
-            "dist_low_pct": round(dist_low_pct, 1),
-            "stage": stage,
-            "minervini_score": minervini_score,
-            "minervini_pass": minervini_pass,
-            "minervini_checks": m_checks,
-            "vol_breakout": vol_breakout,
-            "history_60d": [round(float(x), 2) for x in tail_60["Close"].tolist()],
-        })
+        <!-- 4 Strategy KPI Cards -->
+        <div id="overviewKpiGrid" class="lg:col-span-7 grid grid-cols-1 sm:grid-cols-2 gap-4"></div>
+      </div>
 
-    # 依 RS Rating 由高至低排序
-    stocks_out.sort(key=lambda x: (x["minervini_pass"], x["rs_rating"], x["turnover_m_hkd"]), reverse=True)
+      <!-- Middle Row: Dual Charts (30D Indices + 30D Southbound Flow) -->
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <div class="lg:col-span-7 bg-terminal-card border border-terminal-border rounded-xl p-5">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div>
+              <h3 class="text-sm sm:text-base font-semibold text-white">30 日恒生指數 (^HSI) vs 恒生科指 ETF (3033.HK)</h3>
+              <p class="text-xs text-gray-400">雙軸收市走勢對比</p>
+            </div>
+          </div>
+          <div class="h-64 relative">
+            <canvas id="indices30dChart"></canvas>
+          </div>
+        </div>
 
-    # 4. 大市指數與風險敞口評分 (0-100)
-    hsi = data_map["^HSI"]["Close"]
-    hsi_last = float(hsi.iloc[-1])
-    hsi_sma50 = float(hsi.rolling(50).mean().iloc[-1])
-    hsi_sma200 = float(hsi.rolling(200).mean().iloc[-1])
-    latest_b = breadth_history[0]
+        <div class="lg:col-span-5 bg-terminal-card border border-terminal-border rounded-xl p-5 flex flex-col">
+          <div class="mb-3">
+            <h3 class="text-sm sm:text-base font-semibold text-white">30 日北水南向資金淨流入</h3>
+            <p class="text-xs text-gray-400">單位：億港元 (HK$ Bn)</p>
+          </div>
+          <div id="southboundChartWrap" class="h-64 relative flex-1">
+            <canvas id="southbound30dChart"></canvas>
+            <div id="southboundEmptyNote" class="hidden absolute inset-0 flex flex-col items-center justify-center text-center p-4 bg-[#0b0f19]/60 rounded-lg border border-dashed border-gray-700">
+              <span class="text-2xl mb-1.5">💧</span>
+              <p class="text-xs font-medium text-gray-300">本期 JSON 暫無南向資金日線數據</p>
+              <p class="text-[11px] text-gray-500 mt-1">當遠端抓取受限時會自動略過，不影響選股與寬度運算</p>
+            </div>
+          </div>
+        </div>
+      </div>
 
-    exposure = 0
-    if hsi_last > hsi_sma50:
-        exposure += 25
-    if hsi_last > hsi_sma200:
-        exposure += 25
-    exposure += int(min(25, max(0, latest_b["t2108"] * 0.4)))
-    exposure += int(min(25, max(0, latest_b["ratio_5d"] * 12)))
+      <!-- Bottom Row: Top 8 Minervini/RS Leaders & Top 8 Volume Breakouts -->
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div class="bg-terminal-card border border-terminal-border rounded-xl p-5">
+          <div class="flex items-center justify-between mb-3">
+            <h3 class="text-sm sm:text-base font-semibold text-white">🏆 Top 8 Minervini / RS 領漲龍頭</h3>
+            <button onclick="jumpToScreenerPreset('minervini8')" class="text-xs text-blue-400 hover:text-blue-300">查看全部 →</button>
+          </div>
+          <div id="topLeadersList" class="divide-y divide-gray-800/70"></div>
+        </div>
 
-    hstech = data_map["3033.HK"]["Close"] if "3033.HK" in data_map else hsi
-    idx_30 = pd.concat([hsi.rename("hsi"), hstech.rename("hstech")], axis=1).dropna().tail(30)
+        <div class="bg-terminal-card border border-terminal-border rounded-xl p-5">
+          <div class="flex items-center justify-between mb-3">
+            <h3 class="text-sm sm:text-base font-semibold text-white">⚡ Top 8 放量突破訊號股</h3>
+            <button onclick="jumpToScreenerPreset('breakout')" class="text-xs text-blue-400 hover:text-blue-300">查看全部 →</button>
+          </div>
+          <div id="topBreakoutsList" class="divide-y divide-gray-800/70"></div>
+        </div>
+      </div>
+    </section>
 
-    payload = {
-        "meta": {
-            "updated_at_hkt": datetime.now(HKT).strftime("%Y-%m-%d %H:%M HKT"),
-            "trade_date": close_df.index[-1].strftime("%Y-%m-%d"),
-            "universe": "HK Southbound Stock Connect (港股通)",
-            "universe_count": len(stocks_out),
-            "minervini_count": sum(1 for s in stocks_out if s["minervini_pass"]),
-            "breakout_count": sum(1 for s in stocks_out if s["vol_breakout"]),
-        },
-        "market_exposure": {
-            "score": exposure,
-            "regime": "積極進攻" if exposure >= 70 else "審慎選股" if exposure >= 45 else "防禦減倉",
-            "hsi_close": round(hsi_last, 2),
-            "hsi_above_sma50": hsi_last > hsi_sma50,
-            "hsi_above_sma200": hsi_last > hsi_sma200,
-        },
-        "indices_30d": [
-            {
-                "date": d.strftime("%Y-%m-%d"),
-                "hsi": round(float(r["hsi"]), 2),
-                "hstech_etf": round(float(r["hstech"]), 3),
-            }
-            for d, r in idx_30.iterrows()
-        ],
-        "southbound_flow_30d": fetch_southbound_flow_30d(),
-        "breadth_15d": breadth_history,
-        "rrg": compute_rrg(data_map, hsi),
-        "stocks": stocks_out,
+    <!-- ==================== TAB 2: SCREENER (港股通選股器) ==================== -->
+    <section id="tab-screener" class="tab-panel hidden space-y-4">
+      <!-- Search & Filter Card -->
+      <div class="bg-terminal-card border border-terminal-border rounded-xl p-4 space-y-3.5">
+        <!-- Quick Strategy Pills + Actions -->
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-1.5" id="screenerPresetPills">
+            <button onclick="setScreenerPreset('all')" data-preset="all" class="preset-btn px-3 py-1.5 rounded-lg text-xs font-medium border transition">全部</button>
+            <button onclick="setScreenerPreset('minervini8')" data-preset="minervini8" class="preset-btn px-3 py-1.5 rounded-lg text-xs font-medium border transition">Minervini 8/8</button>
+            <button onclick="setScreenerPreset('minervini6')" data-preset="minervini6" class="preset-btn px-3 py-1.5 rounded-lg text-xs font-medium border transition">Minervini ≥6/8</button>
+            <button onclick="setScreenerPreset('breakout')" data-preset="breakout" class="preset-btn px-3 py-1.5 rounded-lg text-xs font-medium border transition">放量突破</button>
+            <button onclick="setScreenerPreset('stage2')" data-preset="stage2" class="preset-btn px-3 py-1.5 rounded-lg text-xs font-medium border transition">Stage 2</button>
+            <button onclick="setScreenerPreset('rs85')" data-preset="rs85" class="preset-btn px-3 py-1.5 rounded-lg text-xs font-medium border transition">RS ≥ 85</button>
+            <button onclick="setScreenerPreset('turnover100')" data-preset="turnover100" class="preset-btn px-3 py-1.5 rounded-lg text-xs font-medium border transition">成交 ≥ 1億</button>
+          </div>
+          <div class="flex items-center gap-2">
+            <button onclick="resetScreenerFilters()" class="px-3 py-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 text-xs text-gray-300 border border-gray-700 transition">重置篩選</button>
+            <button onclick="exportScreenerCSV()" class="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs text-white font-medium transition flex items-center gap-1.5">
+              <span>⬇</span> 匯出 CSV
+            </button>
+          </div>
+        </div>
+
+        <!-- Detailed Filter Inputs -->
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 pt-2.5 border-t border-gray-800">
+          <div>
+            <label class="block text-[11px] text-gray-400 mb-1">搜尋代碼 / 名稱 / 板塊</label>
+            <input id="filterSearch" type="text" placeholder="如：700、0700.HK、騰訊..." oninput="onSearchInput()"
+              class="w-full px-3 py-1.5 rounded-lg bg-[#0b0f19] border border-gray-700 text-xs text-white focus:outline-none focus:border-blue-500" />
+          </div>
+          <div>
+            <label class="block text-[11px] text-gray-400 mb-1">板塊 (Sector)</label>
+            <select id="filterSector" onchange="applyScreenerFilters(true)"
+              class="w-full px-3 py-1.5 rounded-lg bg-[#0b0f19] border border-gray-700 text-xs text-white focus:outline-none focus:border-blue-500">
+              <option value="all">全部板塊</option>
+            </select>
+          </div>
+          <div>
+            <label class="block text-[11px] text-gray-400 mb-1">階段 (Stage)</label>
+            <select id="filterStage" onchange="applyScreenerFilters(true)"
+              class="w-full px-3 py-1.5 rounded-lg bg-[#0b0f19] border border-gray-700 text-xs text-white focus:outline-none focus:border-blue-500">
+              <option value="all">全部階段</option>
+              <option value="Stage 2">Stage 2 (上升通道)</option>
+              <option value="Stage 1/3">Stage 1/3 (築底/派發)</option>
+              <option value="Stage 4">Stage 4 (下跌趨勢)</option>
+            </select>
+          </div>
+          <div>
+            <label class="block text-[11px] text-gray-400 mb-1">最低 RS 評分 (0-99)</label>
+            <input id="filterMinRS" type="number" min="0" max="99" placeholder="例如 70" oninput="onNumericFilterInput()"
+              class="w-full px-3 py-1.5 rounded-lg bg-[#0b0f19] border border-gray-700 text-xs text-white num focus:outline-none focus:border-blue-500" />
+          </div>
+          <div>
+            <label class="block text-[11px] text-gray-400 mb-1">最低成交額 (百萬港元)</label>
+            <input id="filterMinTurnover" type="number" min="0" step="10" placeholder="例如 50" oninput="onNumericFilterInput()"
+              class="w-full px-3 py-1.5 rounded-lg bg-[#0b0f19] border border-gray-700 text-xs text-white num focus:outline-none focus:border-blue-500" />
+          </div>
+        </div>
+      </div>
+
+      <!-- Screener Table Container with Top Summary & Bottom Pagination -->
+      <div class="bg-terminal-card border border-terminal-border rounded-xl overflow-hidden">
+        <!-- Top Pagination Summary Bar -->
+        <div class="px-4 py-2.5 border-b border-gray-800 flex flex-wrap items-center justify-between gap-2 text-xs text-gray-400">
+          <div id="screenerTopSummary">顯示第 0 - 0 隻，共 0 隻符合條件</div>
+          <div class="flex items-center gap-2">
+            <span>每頁顯示：</span>
+            <select id="pageSizeSelect" onchange="changePageSize(this.value)" class="px-2 py-1 rounded bg-[#0b0f19] border border-gray-700 text-xs text-white num focus:outline-none focus:border-blue-500">
+              <option value="25">25</option>
+              <option value="50" selected>50</option>
+              <option value="100">100</option>
+              <option value="200">200</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- Table -->
+        <div class="overflow-x-auto">
+          <table class="w-full text-left border-collapse">
+            <thead>
+              <tr class="bg-[#0e1422] text-[11px] text-gray-400 uppercase tracking-wider border-b border-gray-800 select-none">
+                <th class="py-2.5 px-3 w-10 text-center">★</th>
+                <th class="py-2.5 px-3 cursor-pointer hover:text-white" onclick="sortScreener('code')">代碼 / 名稱 <span class="sort-ind" data-col="code"></span></th>
+                <th class="py-2.5 px-3 cursor-pointer hover:text-white" onclick="sortScreener('sector')">板塊 <span class="sort-ind" data-col="sector"></span></th>
+                <th class="py-2.5 px-3 text-right cursor-pointer hover:text-white" onclick="sortScreener('price')">現價 (HK$) <span class="sort-ind" data-col="price"></span></th>
+                <th class="py-2.5 px-3 text-right cursor-pointer hover:text-white" onclick="sortScreener('chg_1d')">漲跌幅% <span class="sort-ind" data-col="chg_1d"></span></th>
+                <th class="py-2.5 px-3 cursor-pointer hover:text-white" onclick="sortScreener('rs_rating')">RS 評分 <span class="sort-ind" data-col="rs_rating"></span></th>
+                <th class="py-2.5 px-3 text-right cursor-pointer hover:text-white" onclick="sortScreener('rvol')">量比 (RVOL) <span class="sort-ind" data-col="rvol"></span></th>
+                <th class="py-2.5 px-3 text-right cursor-pointer hover:text-white" onclick="sortScreener('turnover_m_hkd')">成交額 (M) <span class="sort-ind" data-col="turnover_m_hkd"></span></th>
+                <th class="py-2.5 px-3 text-right cursor-pointer hover:text-white" onclick="sortScreener('dist_high_pct')">距52週高點% <span class="sort-ind" data-col="dist_high_pct"></span></th>
+                <th class="py-2.5 px-3 text-center cursor-pointer hover:text-white" onclick="sortScreener('stage')">階段 <span class="sort-ind" data-col="stage"></span></th>
+                <th class="py-2.5 px-3 cursor-pointer hover:text-white" onclick="sortScreener('minervini_score')">Minervini <span class="sort-ind" data-col="minervini_score"></span></th>
+              </tr>
+            </thead>
+            <tbody id="screenerTableBody" class="divide-y divide-gray-800/70 text-xs"></tbody>
+          </table>
+        </div>
+
+        <!-- Bottom Pagination Controls -->
+        <div class="px-4 py-3 border-t border-gray-800 bg-[#0e1422] flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div id="paginationButtons" class="flex flex-wrap items-center gap-1"></div>
+          <div class="flex items-center gap-2 text-gray-400">
+            <span>跳至第</span>
+            <input id="pageJumpInput" type="number" min="1" class="w-16 px-2 py-1 rounded bg-[#0b0f19] border border-gray-700 text-xs text-white num text-center focus:outline-none focus:border-blue-500"
+              onkeydown="if(event.key==='Enter') jumpToPageInput()" />
+            <span>頁</span>
+            <button onclick="jumpToPageInput()" class="px-2.5 py-1 rounded bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 transition">前往</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 3: BREADTH (市場寬度) ==================== -->
+    <section id="tab-breadth" class="tab-panel hidden space-y-5">
+      <!-- 5 StockBee KPI Cards -->
+      <div id="breadthKpiGrid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5"></div>
+
+      <!-- 15-Day StockBee Chart -->
+      <div class="bg-terminal-card border border-terminal-border rounded-xl p-5">
+        <div class="mb-3">
+          <h3 class="text-sm sm:text-base font-semibold text-white">港股通 15 日市場寬度走勢 (StockBee 風格)</h3>
+          <p class="text-xs text-gray-400">左軸柱狀：單日升 ≥4% vs 跌 ≥4% 家數 ｜ 右軸折線：T2108 (&gt;40MA 比例 %)</p>
+        </div>
+        <div class="h-72 relative">
+          <canvas id="breadth15dChart"></canvas>
+        </div>
+      </div>
+
+      <!-- 15-Day Heatmap Table -->
+      <div class="bg-terminal-card border border-terminal-border rounded-xl overflow-hidden">
+        <div class="px-4 py-3 border-b border-gray-800 flex flex-wrap items-center justify-between gap-2">
+          <h3 class="text-sm font-semibold text-white">StockBee 港股通市場寬度熱力表 (近 15 個交易日)</h3>
+          <span class="text-[11px] text-gray-400">強勢爆發區 (5日比率 ≥ 1.8 / T2108 ≥ 60%) ｜ 超賣警戒區 (T2108 ≤ 30%)</span>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="w-full text-right border-collapse text-xs">
+            <thead>
+              <tr class="bg-[#0e1422] text-[11px] text-gray-400 border-b border-gray-800">
+                <th class="py-2.5 px-4 text-left">交易日期</th>
+                <th class="py-2.5 px-4">單日升 ≥4%</th>
+                <th class="py-2.5 px-4">單日跌 ≥4%</th>
+                <th class="py-2.5 px-4">5日寬度比率</th>
+                <th class="py-2.5 px-4">10日寬度比率</th>
+                <th class="py-2.5 px-4">T2108 (&gt;40MA %)</th>
+              </tr>
+            </thead>
+            <tbody id="breadthTableBody" class="divide-y divide-gray-800/70 num"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 4: RRG (板塊輪動) ==================== -->
+    <section id="tab-rrg" class="tab-panel hidden space-y-5">
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <!-- Interactive HTML5 Canvas RRG -->
+        <div class="lg:col-span-7 bg-terminal-card border border-terminal-border rounded-xl p-5 flex flex-col">
+          <div class="flex flex-wrap items-center justify-between gap-3 mb-3">
+            <div>
+              <h3 class="text-sm sm:text-base font-semibold text-white">港股通板塊相對輪動圖 · Relative Rotation Graph (RRG)</h3>
+              <p class="text-xs text-gray-400">基準：恒生指數 (100, 100) ｜ 點擊右側板塊可高亮軌跡並篩選成分股</p>
+            </div>
+            <div class="flex items-center gap-2 text-xs">
+              <span class="text-gray-400">軌跡長度：</span>
+              <input id="rrgTailSlider" type="range" min="2" max="8" value="6" oninput="document.getElementById('rrgTailLabel').textContent=this.value+'週'; drawRRGCanvas()" class="w-24" />
+              <span id="rrgTailLabel" class="num text-blue-400 font-semibold w-8">6週</span>
+            </div>
+          </div>
+          <div class="w-full h-[380px] sm:h-[430px] relative">
+            <canvas id="rrgCanvas" class="w-full h-full rounded-lg"></canvas>
+          </div>
+        </div>
+
+        <!-- Sector Legend / Table -->
+        <div class="lg:col-span-5 bg-terminal-card border border-terminal-border rounded-xl overflow-hidden flex flex-col">
+          <div class="px-4 py-3.5 border-b border-gray-800 flex items-center justify-between">
+            <h3 class="text-sm font-semibold text-white">板塊輪動象限清單</h3>
+            <button id="rrgClearHighlightBtn" onclick="selectRRGSector(null)" class="hidden text-xs text-blue-400 hover:text-blue-300">顯示全部</button>
+          </div>
+          <div class="overflow-x-auto flex-1">
+            <table class="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr class="bg-[#0e1422] text-[11px] text-gray-400 border-b border-gray-800">
+                  <th class="py-2.5 px-3">板塊</th>
+                  <th class="py-2.5 px-3">象限</th>
+                  <th class="py-2.5 px-3 text-right">RS-Ratio</th>
+                  <th class="py-2.5 px-3 text-right">RS-Mom</th>
+                  <th class="py-2.5 px-3 text-right">操作</th>
+                </tr>
+              </thead>
+              <tbody id="rrgTableBody" class="divide-y divide-gray-800/70"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 5: WATCHLIST & NOTES (自選股與筆記) ==================== -->
+    <section id="tab-watchlist" class="tab-panel hidden space-y-4">
+      <div class="bg-terminal-card border border-terminal-border rounded-xl overflow-hidden">
+        <div class="px-5 py-3.5 border-b border-gray-800 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 class="text-sm sm:text-base font-semibold text-white">⭐ 個人自選股與交易筆記</h3>
+            <p class="text-xs text-gray-400">資料自動儲存於瀏覽器 LocalStorage，並即時同步最新港股通收市數據</p>
+          </div>
+          <button onclick="switchTab('screener')" class="px-3 py-1.5 rounded-lg bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/30 text-blue-400 text-xs font-medium transition">
+            + 前往選股器加入股份
+          </button>
+        </div>
+        <div id="watchlistContainer" class="divide-y divide-gray-800/70"></div>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- ==================== SLIDE-OVER STOCK DETAIL DRAWER ==================== -->
+  <div id="drawerBackdrop" onclick="closeStockDrawer()" class="fixed inset-0 bg-black/60 backdrop-blur-xs z-50 hidden transition-opacity"></div>
+  <aside id="stockDrawer" class="fixed top-0 right-0 h-full w-full max-w-2xl bg-[#0e1422] border-l border-gray-800 z-50 transform translate-x-full transition-transform duration-300 ease-out flex flex-col shadow-2xl">
+    <div id="drawerHeader" class="px-5 py-4 border-b border-gray-800 flex items-start justify-between gap-3 bg-[#0b0f19]"></div>
+    <div id="drawerBody" class="flex-1 overflow-y-auto p-5 space-y-5"></div>
+  </aside>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="fixed bottom-5 right-5 z-50 px-4 py-2.5 rounded-lg bg-gray-900 border border-gray-700 text-xs text-white shadow-xl hidden items-center gap-2"></div>
+
+  <script>
+    // =========================================================================
+    // 1. GLOBAL STATE & CHART REGISTRY
+    // =========================================================================
+    const SECTOR_COLORS = {
+      '科技互聯網': '#818cf8',
+      '半導體AI': '#38bdf8',
+      '新能源車': '#34d399',
+      '內銀金融': '#fbbf24',
+      '高息電訊能源': '#f472b6',
+      '黃金有色': '#f59e0b',
+      '醫藥生物': '#fb7185',
+      '消費內需': '#c084fc',
+      '港股通綜合': '#94a3b8'
+    };
+
+    const MINERVINI_LABELS = [
+      { key: 'price_above_150_200', text: '現價高於 150MA 及 200MA' },
+      { key: 'sma150_above_200', text: '150MA 高於 200MA' },
+      { key: 'sma200_uptrend', text: '200MA 處於上升趨勢（高於 20 日前）' },
+      { key: 'sma50_above_150_200', text: '50MA 高於 150MA 及 200MA' },
+      { key: 'price_above_50', text: '現價高於 50MA' },
+      { key: 'above_52w_low_30pct', text: '現價高於 52 週低點至少 30%' },
+      { key: 'within_52w_high_25pct', text: '現價距離 52 週高點 25% 以內' },
+      { key: 'rs_above_70', text: 'RS 相對強度評分 ≥ 70' }
+    ];
+
+    let appState = {
+      data: null,
+      isLive: false,
+      activeTab: 'overview',
+      cnColors: localStorage.getItem('hkquant_cn_colors') === 'true',
+      // Screener state
+      preset: 'all',
+      sortKey: 'rs_rating',
+      sortDir: 'desc',
+      currentPage: 1,
+      pageSize: 50,
+      filteredStocks: [],
+      // RRG state
+      selectedRRGSector: null,
+      // Drawer state
+      drawerCode: null,
+      showSMA: { sma50: true, sma150: true, sma200: true },
+      // Persisted Watchlist & Notes
+      watchlist: JSON.parse(localStorage.getItem('hkquant_watchlist') || '["0700.HK","1810.HK","0981.HK","9992.HK","1211.HK","0941.HK"]'),
+      notes: JSON.parse(localStorage.getItem('hkquant_notes') || '{"0700.HK":"核心權重股，關注回踩50日線支撐","1810.HK":"Stage 2 領漲龍頭"}')
+    };
+
+    // Chart.js instances registry to ensure clean destruction before re-creation
+    const charts = {
+      exposure: null,
+      indices30d: null,
+      southbound30d: null,
+      breadth15d: null,
+      drawer60d: null
+    };
+
+    function destroyChart(key) {
+      if (charts[key]) {
+        charts[key].destroy();
+        charts[key] = null;
+      }
     }
 
-    OUTPUT_PATH.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-    print(
-        f"更新完成！港股通共 {len(stocks_out)} 隻，"
-        f"Minervini 全中 {payload['meta']['minervini_count']} 隻，"
-        f"放量突破 {payload['meta']['breakout_count']} 隻。"
-    )
+    // =========================================================================
+    // 2. HELPERS & COLOR MODE
+    // =========================================================================
+    function getUpColor() { return appState.cnColors ? '#ef4444' : '#10b981'; }
+    function getDownColor() { return appState.cnColors ? '#10b981' : '#ef4444'; }
+    function pctClass(v) { return v >= 0 ? 'text-up' : 'text-down'; }
+    function fmtPct(v, plus = true) {
+      if (v === null || v === undefined || isNaN(v)) return '--';
+      return `${v > 0 && plus ? '+' : ''}${Number(v).toFixed(2)}%`;
+    }
+    function fmtNum(v, dec = 2) {
+      if (v === null || v === undefined || isNaN(v)) return '--';
+      return Number(v).toFixed(dec);
+    }
+    function rsBadgeClass(rs) {
+      if (rs >= 90) return 'bg-emerald-500/20 text-emerald-400 border-emerald-500/40';
+      if (rs >= 80) return 'bg-blue-500/20 text-blue-400 border-blue-500/40';
+      if (rs >= 70) return 'bg-amber-500/20 text-amber-400 border-amber-500/40';
+      return 'bg-gray-800 text-gray-400 border-gray-700';
+    }
+    function stageBadgeClass(stage) {
+      if (stage === 'Stage 2') return 'bg-up-soft text-up border';
+      if (stage === 'Stage 4') return 'bg-down-soft text-down border';
+      return 'bg-gray-800 text-gray-300 border border-gray-700';
+    }
+    function showToast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.remove('hidden');
+      el.classList.add('flex');
+      clearTimeout(window._toastTimer);
+      window._toastTimer = setTimeout(() => {
+        el.classList.add('hidden');
+        el.classList.remove('flex');
+      }, 2500);
+    }
 
+    function applyColorModeUI() {
+      document.documentElement.classList.toggle('cn-colors', appState.cnColors);
+      document.getElementById('colorModeLabel').textContent = appState.cnColors ? '紅升綠跌 (A股)' : '綠升紅跌 (港美)';
+    }
 
-if __name__ == "__main__":
-    main()
+    function toggleColorMode() {
+      appState.cnColors = !appState.cnColors;
+      localStorage.setItem('hkquant_cn_colors', String(appState.cnColors));
+      applyColorModeUI();
+      renderActiveTab();
+      if (appState.drawerCode) {
+        const st = appState.data.stocks.find(s => s.code === appState.drawerCode);
+        if (st) renderDrawerChart(st);
+      }
+      showToast(`已切換為${appState.cnColors ? '紅升綠跌 (A股)' : '綠升紅跌 (港美)'}配色`);
+    }
+
+    // =========================================================================
+    // 3. FALLBACK DEMO DATA GENERATOR (520 REALISTIC HK GGT STOCKS)
+    // =========================================================================
+    function seededRand(seed) {
+      const x = Math.sin(seed) * 10000;
+      return x - Math.floor(x);
+    }
+
+    function generateFallbackDemoData() {
+      const realSeeds = [
+        ['0700.HK','騰訊控股','科技互聯網',432.6,2.15,91,1.65,9840],
+        ['9988.HK','阿里巴巴-W','科技互聯網',98.4,1.86,83,1.38,7620],
+        ['3690.HK','美團-W','科技互聯網',176.2,3.42,95,1.92,6450],
+        ['1810.HK','小米集團-W','科技互聯網',31.85,4.25,98,2.18,5890],
+        ['0981.HK','中芯國際','半導體AI',29.45,5.18,99,2.45,6120],
+        ['1211.HK','比亞迪股份','新能源車',284.4,2.64,92,1.58,4120],
+        ['0941.HK','中國移動','高息電訊能源',76.85,0.65,78,1.05,2180],
+        ['0883.HK','中國海洋石油','高息電訊能源',19.64,1.12,76,1.18,2640],
+        ['2899.HK','紫金礦業','黃金有色',17.82,2.94,88,1.68,1860],
+        ['9992.HK','泡泡瑪特','消費內需',92.65,3.85,99,1.88,2740],
+        ['0388.HK','香港交易所','內銀金融',324.6,2.85,89,1.74,3840],
+        ['0939.HK','建設銀行','內銀金融',6.28,0.80,77,1.14,2890],
+        ['2318.HK','中國平安','內銀金融',48.65,1.35,81,1.32,3420],
+        ['1801.HK','信達生物','醫藥生物',42.30,3.15,86,1.62,1120],
+        ['2015.HK','理想汽車-W','新能源車',104.2,1.45,79,1.24,2150],
+        ['9868.HK','小鵬汽車-W','新能源車',54.80,4.62,96,2.08,2480],
+        ['0857.HK','中國石油股份','高息電訊能源',6.12,0.98,74,1.12,1480],
+        ['1088.HK','中國神華','高息電訊能源',34.80,0.45,73,0.96,1260],
+        ['1347.HK','華虹半導體','半導體AI',24.15,4.85,94,2.24,1890],
+        ['9880.HK','優必選','半導體AI',118.4,6.20,97,2.65,1420],
+        ['2276.HK','康耐特光學','消費內需',18.90,4.12,95,1.95,380],
+        ['2020.HK','安踏體育','消費內需',86.50,1.25,75,1.15,1140],
+        ['1299.HK','友邦保險','內銀金融',62.15,-0.48,64,0.88,1920],
+        ['0005.HK','匯豐控股','內銀金融',74.20,0.95,85,1.12,2450],
+        ['9618.HK','京東集團-SW','科技互聯網',152.6,1.68,86,1.45,3120],
+        ['9888.HK','百度集團-SW','科技互聯網',89.40,1.12,68,1.08,1340],
+        ['0175.HK','吉利汽車','新能源車',15.24,3.12,93,1.82,1980],
+        ['1398.HK','工商銀行','內銀金融',4.86,0.62,76,1.04,2120],
+        ['3988.HK','中國銀行','內銀金融',3.92,0.51,75,1.02,1760],
+        ['1818.HK','招金礦業','黃金有色',13.46,2.45,84,1.62,620],
+        ['3993.HK','洛陽鉬業','黃金有色',6.84,2.10,82,1.48,740],
+        ['0020.HK','商湯-W','半導體AI',1.78,3.48,87,1.86,980],
+        ['6160.HK','百濟神州','醫藥生物',134.8,1.92,85,1.42,890],
+        ['2269.HK','藥明生物','醫藥生物',16.42,-1.65,42,0.92,1420],
+        ['9633.HK','農夫山泉','消費內需',34.60,0.85,62,0.95,680]
+      ];
+
+      const sectors = ['科技互聯網','內銀金融','黃金有色','半導體AI','新能源車','高息電訊能源','醫藥生物','消費內需','港股通綜合'];
+      const namePrefixes = ['中國','華潤','中銀','招商','國藥','華能','中鋁','海爾','中聯','京東','網易','聯想','金山','萬洲','海底','康師','比亞','廣汽','長城','中興','瑞聲','舜宇','藥明','石藥','翰森','信義','福萊','龍源','新奧','越秀'];
+      const nameSuffixes = ['控股','集團','股份','國際','科技','醫藥','能源','資源','電子','光學','汽車','生物','材料','地產','電力','金融','證券','保險','食品','飲料'];
+
+      const usedCodes = new Set(realSeeds.map(s => s[0]));
+      const stocks = [];
+
+      for (let i = 0; i < 520; i++) {
+        let code, name, sector, price, chg_1d, rs_rating, rvol, turnover_m_hkd;
+        if (i < realSeeds.length) {
+          [code, name, sector, price, chg_1d, rs_rating, rvol, turnover_m_hkd] = realSeeds[i];
+        } else {
+          let num = 100 + Math.floor(seededRand(i * 17 + 3) * 9800);
+          code = `${String(num).padStart(4, '0')}.HK`;
+          while (usedCodes.has(code)) {
+            num = (num + 1) % 9999;
+            code = `${String(Math.max(1, num)).padStart(4, '0')}.HK`;
+          }
+          usedCodes.add(code);
+          const pIdx = Math.floor(seededRand(i * 23 + 1) * namePrefixes.length);
+          const sIdx = Math.floor(seededRand(i * 31 + 7) * nameSuffixes.length);
+          name = namePrefixes[pIdx] + nameSuffixes[sIdx];
+          sector = sectors[i % sectors.length];
+          price = Number((2.5 + seededRand(i * 13 + 5) * 145).toFixed(2));
+          chg_1d = Number(((seededRand(i * 19 + 9) - 0.46) * 9.5).toFixed(2));
+          rs_rating = Math.max(1, Math.min(99, Math.round(seededRand(i * 29 + 11) * 98 + 1)));
+          rvol = Number((0.45 + seededRand(i * 37 + 2) * 2.2).toFixed(2));
+          turnover_m_hkd = Number((8 + Math.pow(seededRand(i * 41 + 4), 2.5) * 1600).toFixed(1));
+        }
+
+        // Generate 60-day history consistent with rs_rating
+        const drift3m = (rs_rating - 50) * 0.0065;
+        let p = price / Math.max(0.4, 1 + drift3m);
+        const step = Math.pow(price / p, 1 / 59);
+        const history_60d = [];
+        for (let d = 0; d < 60; d++) {
+          const noise = (seededRand(i * 100 + d + 13) - 0.49) * 0.032;
+          p = Math.max(0.5, p * step * (1 + noise));
+          history_60d.push(Number(p.toFixed(2)));
+        }
+        history_60d[59] = price;
+
+        const strong = rs_rating >= 72;
+        const sma50 = Number((price * (strong ? (0.91 + seededRand(i + 1) * 0.06) : (1.01 + seededRand(i + 1) * 0.08))).toFixed(2));
+        const sma150 = Number((sma50 * (strong ? (0.92 + seededRand(i + 2) * 0.05) : (1.02 + seededRand(i + 2) * 0.06))).toFixed(2));
+        const sma200 = Number((sma150 * (strong ? (0.94 + seededRand(i + 3) * 0.04) : (1.01 + seededRand(i + 3) * 0.05))).toFixed(2));
+
+        const dist_high_pct = Number((strong ? -(seededRand(i + 4) * 18) : -(12 + seededRand(i + 4) * 42)).toFixed(1));
+        const dist_low_pct = Number((strong ? (32 + seededRand(i + 5) * 95) : (5 + seededRand(i + 5) * 35)).toFixed(1));
+
+        const checks = {
+          price_above_150_200: price > sma150 && price > sma200,
+          sma150_above_200: sma150 > sma200,
+          sma200_uptrend: strong || seededRand(i + 6) > 0.55,
+          sma50_above_150_200: sma50 > sma150 && sma50 > sma200,
+          price_above_50: price > sma50,
+          above_52w_low_30pct: dist_low_pct >= 30,
+          within_52w_high_25pct: dist_high_pct >= -25,
+          rs_above_70: rs_rating >= 70
+        };
+        const minervini_score = Object.values(checks).filter(Boolean).length;
+        const minervini_pass = minervini_score === 8;
+        const vol_breakout = chg_1d >= 3.5 && rvol >= 1.5 && dist_high_pct >= -12;
+        const stage = (price > sma150 && sma50 > sma150) ? 'Stage 2' : (price < sma150 && sma50 < sma150) ? 'Stage 4' : 'Stage 1/3';
+
+        stocks.push({
+          code, name, sector, price, chg_1d, rs_rating, rvol, turnover_m_hkd,
+          sma50, sma150, sma200, dist_high_pct, dist_low_pct, stage,
+          minervini_score, minervini_pass, minervini_checks: checks,
+          vol_breakout, history_60d
+        });
+      }
+
+      stocks.sort((a, b) => (b.minervini_pass - a.minervini_pass) || (b.rs_rating - a.rs_rating) || (b.turnover_m_hkd - a.turnover_m_hkd));
+
+      // 30D Indices & Southbound Flow
+      const indices_30d = [];
+      const southbound_flow_30d = [];
+      let hsi = 19980, hstech = 4.38;
+      const baseDate = new Date(2026, 10, 2);
+      for (let i = 0; i < 30; i++) {
+        const d = new Date(baseDate.getTime() + i * 86400000);
+        const dateStr = d.toISOString().slice(0, 10);
+        const r = seededRand(i * 17 + 9);
+        hsi = Number((hsi * (1 + (r - 0.43) * 0.022)).toFixed(2));
+        hstech = Number((hstech * (1 + (r - 0.42) * 0.032)).toFixed(3));
+        indices_30d.push({ date: dateStr, hsi, hstech_etf: hstech });
+        southbound_flow_30d.push({ date: dateStr, net_bn_hkd: Number(((r - 0.34) * 115).toFixed(2)) });
+      }
+
+      // 15D Breadth (ordered newest first)
+      const breadth_15d = [];
+      let t2108 = 54.0;
+      for (let i = 0; i < 15; i++) {
+        const idx = 15 + i;
+        const r = seededRand(idx * 23 + 4);
+        t2108 = Math.min(82, Math.max(26, Number((t2108 + (r - 0.44) * 6.5).toFixed(1))));
+        breadth_15d.push({
+          date: indices_30d[idx].date,
+          up_4pct: Math.round(35 + r * 95),
+          down_4pct: Math.round(75 - r * 55),
+          ratio_5d: Number((1.05 + r * 1.55).toFixed(2)),
+          ratio_10d: Number((1.02 + r * 1.25).toFixed(2)),
+          t2108
+        });
+      }
+      breadth_15d.reverse(); // newest first
+
+      // RRG 8-week trails
+      const rrgSeeds = [
+        { sector:'半導體AI', base:[101.2, 100.8], d:[0.65, 0.38] },
+        { sector:'科技互聯網', base:[101.0, 101.2], d:[0.52, -0.05] },
+        { sector:'新能源車', base:[98.8, 100.4], d:[0.62, 0.22] },
+        { sector:'消費內需', base:[98.2, 99.6], d:[0.48, 0.32] },
+        { sector:'黃金有色', base:[99.4, 99.8], d:[0.38, 0.18] },
+        { sector:'內銀金融', base:[101.5, 100.4], d:[-0.08, -0.18] },
+        { sector:'高息電訊能源', base:[102.8, 99.6], d:[-0.32, -0.14] },
+        { sector:'醫藥生物', base:[96.6, 98.4], d:[0.34, 0.35] }
+      ];
+      const rrg = rrgSeeds.map((item, idx) => {
+        const trail = [];
+        for (let w = 0; w < 8; w++) {
+          const dt = new Date(2026, 9, 10 + w * 7).toISOString().slice(0, 10);
+          trail.push({
+            date: dt,
+            rs_ratio: Number((item.base[0] + item.d[0] * w + (seededRand(idx * 10 + w) - 0.5) * 0.3).toFixed(2)),
+            rs_momentum: Number((item.base[1] + item.d[1] * w + (seededRand(idx * 20 + w) - 0.5) * 0.3).toFixed(2))
+          });
+        }
+        const last = trail[trail.length - 1];
+        const quadrant = last.rs_ratio >= 100 && last.rs_momentum >= 100 ? 'Leading'
+          : last.rs_ratio >= 100 ? 'Weakening'
+          : last.rs_momentum >= 100 ? 'Improving' : 'Lagging';
+        return { sector: item.sector, quadrant, rs_ratio: last.rs_ratio, rs_momentum: last.rs_momentum, trail };
+      });
+
+      return {
+        meta: {
+          updated_at_hkt: '2026-12-03 16:30 HKT',
+          trade_date: indices_30d[indices_30d.length - 1].date,
+          universe: 'HK Southbound Stock Connect (港股通)',
+          universe_count: stocks.length,
+          minervini_count: stocks.filter(s => s.minervini_pass).length,
+          breakout_count: stocks.filter(s => s.vol_breakout).length
+        },
+        market_exposure: {
+          score: 76,
+          regime: '積極進攻',
+          hsi_close: indices_30d[indices_30d.length - 1].hsi,
+          hsi_above_sma50: true,
+          hsi_above_sma200: true
+        },
+        indices_30d,
+        southbound_flow_30d,
+        breadth_15d,
+        rrg,
+        stocks
+      };
+    }
+
+    // =========================================================================
+    // 4. DATA LOADING (LIVE JSON + LOCAL UPLOAD + FALLBACK)
+    // =========================================================================
+    async function loadInitialData() {
+      try {
+        const res = await fetch(`./data/hk_ggt_data.json?t=${Date.now()}`, { cache: 'no-store' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const json = await res.json();
+        if (!json || !Array.isArray(json.stocks)) throw new Error('JSON 格式不正確');
+        hydrateDashboard(json, true);
+      } catch (err) {
+        console.warn('未能載入 ./data/hk_ggt_data.json，啟用 520 隻港股通模擬模式:', err.message);
+        hydrateDashboard(generateFallbackDemoData(), false);
+      }
+    }
+
+    function handleLocalJsonUpload(event) {
+      const file = event.target.files && event.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = (e) => {
+        try {
+          const parsed = JSON.parse(e.target.result);
+          if (!parsed || !Array.isArray(parsed.stocks)) throw new Error('缺少 stocks 陣列');
+          hydrateDashboard(parsed, true);
+          showToast(`成功載入本地 JSON（共 ${parsed.stocks.length} 隻港股通）`);
+        } catch (err) {
+          showToast(`JSON 解析失敗：${err.message}`);
+        }
+      };
+      reader.readAsText(file);
+      event.target.value = '';
+    }
+
+    function hydrateDashboard(data, isLive) {
+      appState.data = data;
+      appState.isLive = isLive;
+
+      // Update Header Status Badge
+      const badge = document.getElementById('dataStatusBadge');
+      const count = data.meta?.universe_count ?? data.stocks.length;
+      if (isLive) {
+        badge.className = 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/15 text-emerald-400 border border-emerald-500/30';
+        badge.innerHTML = `<span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span> LIVE · 港股通 ${count} 隻 · 更新：${data.meta?.updated_at_hkt || '--'}`;
+      } else {
+        badge.className = 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-amber-500/15 text-amber-400 border border-amber-500/30';
+        badge.innerHTML = `<span class="w-2 h-2 rounded-full bg-amber-400"></span> DEMO 預覽 · 模擬 ${count} 隻港股通`;
+      }
+
+      document.getElementById('navUniverseCount').textContent = count;
+      document.getElementById('watchlistCountBadge').textContent = appState.watchlist.length;
+
+      // Populate Sector dropdown dynamically from dataset
+      const sectorSelect = document.getElementById('filterSector');
+      const uniqueSectors = [...new Set(data.stocks.map(s => s.sector).filter(Boolean))].sort();
+      sectorSelect.innerHTML = `<option value="all">全部板塊 (${uniqueSectors.length})</option>` +
+        uniqueSectors.map(sec => `<option value="${sec}">${sec}</option>`).join('');
+
+      applyScreenerFilters(true);
+      renderActiveTab();
+    }
+
+    // =========================================================================
+    // 5. NAVIGATION
+    // =========================================================================
+    function switchTab(tabId) {
+      appState.activeTab = tabId;
+      document.querySelectorAll('.tab-panel').forEach(p => p.classList.add('hidden'));
+      document.getElementById(`tab-${tabId}`).classList.remove('hidden');
+
+      document.querySelectorAll('.nav-tab').forEach(btn => {
+        const active = btn.dataset.tab === tabId;
+        btn.className = `nav-tab px-3.5 py-2.5 text-xs sm:text-sm font-medium border-b-2 transition whitespace-nowrap flex items-center gap-1.5 ${
+          active ? 'border-blue-500 text-white bg-blue-500/5' : 'border-transparent text-gray-400 hover:text-gray-200'
+        }`;
+      });
+      renderActiveTab();
+    }
+
+    function renderActiveTab() {
+      if (!appState.data) return;
+      if (appState.activeTab === 'overview') renderOverview();
+      if (appState.activeTab === 'screener') renderScreenerTable();
+      if (appState.activeTab === 'breadth') renderBreadth();
+      if (appState.activeTab === 'rrg') renderRRGTab();
+      if (appState.activeTab === 'watchlist') renderWatchlistTab();
+    }
+
+    // =========================================================================
+    // 6. TAB 1: OVERVIEW
+    // =========================================================================
+    function renderOverview() {
+      const { meta, market_exposure, indices_30d, southbound_flow_30d, breadth_15d, stocks } = appState.data;
+      const exp = market_exposure || { score: 50, regime: '審慎選股', hsi_close: 0, hsi_above_sma50: false, hsi_above_sma200: false };
+
+      document.getElementById('exposureRegimeText').textContent = exp.regime;
+      document.getElementById('exposureRegimeText').className = `text-lg sm:text-xl font-bold ${exp.score >= 70 ? 'text-up' : exp.score >= 45 ? 'text-amber-400' : 'text-down'}`;
+      document.getElementById('tradeDatePill').textContent = meta?.trade_date || '--';
+      document.getElementById('hsiCloseText').textContent = exp.hsi_close ? Number(exp.hsi_close).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '--';
+      document.getElementById('exposureScoreText').textContent = exp.score;
+
+      const setMaPill = (id, pass) => {
+        const el = document.getElementById(id);
+        el.textContent = pass ? '✓ 站穩線上' : '✕ 跌穿均線';
+        el.className = `px-2 py-0.5 rounded-full text-[11px] font-semibold border ${pass ? 'bg-up-soft text-up' : 'bg-down-soft text-down'}`;
+      };
+      setMaPill('hsi50Pill', exp.hsi_above_sma50);
+      setMaPill('hsi200Pill', exp.hsi_above_sma200);
+      document.getElementById('overviewT2108Text').textContent = breadth_15d?.[0] ? `${breadth_15d[0].t2108}%` : '--';
+
+      // Semicircular Doughnut Gauge
+      destroyChart('exposure');
+      const gaugeColor = exp.score >= 70 ? getUpColor() : exp.score >= 45 ? '#f59e0b' : getDownColor();
+      charts.exposure = new Chart(document.getElementById('exposureGaugeCanvas'), {
+        type: 'doughnut',
+        data: {
+          datasets: [{
+            data: [exp.score, Math.max(0, 100 - exp.score)],
+            backgroundColor: [gaugeColor, '#1f2937'],
+            borderWidth: 0,
+            borderRadius: 6
+          }]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          rotation: -90,
+          circumference: 180,
+          cutout: '76%',
+          plugins: { legend: { display: false }, tooltip: { enabled: false } }
+        }
+      });
+
+      // 4 Strategy KPI Cards
+      const stage2Count = stocks.filter(s => s.stage === 'Stage 2').length;
+      const kpis = [
+        { preset: 'all', title: '港股通總覆蓋', sub: '全量滬深港通標的', count: meta?.universe_count ?? stocks.length, badge: 'Universe', accent: 'border-blue-500/30 hover:border-blue-400' },
+        { preset: 'minervini8', title: 'Minervini 8/8 趨勢模板', sub: '8 點全數通過強勢股', count: meta?.minervini_count ?? stocks.filter(s => s.minervini_pass).length, badge: '8/8 Pass', accent: 'border-emerald-500/30 hover:border-emerald-400' },
+        { preset: 'breakout', title: '放量突破訊號', sub: '大漲 + 量比 ≥1.5x + 逼近新高', count: meta?.breakout_count ?? stocks.filter(s => s.vol_breakout).length, badge: 'Breakout', accent: 'border-purple-500/30 hover:border-purple-400' },
+        { preset: 'stage2', title: 'Stage 2 升勢股', sub: '多頭上升通道結構', count: stage2Count, badge: 'Stage 2', accent: 'border-amber-500/30 hover:border-amber-400' }
+      ];
+      document.getElementById('overviewKpiGrid').innerHTML = kpis.map(k => `
+        <div onclick="jumpToScreenerPreset('${k.preset}')" class="cursor-pointer bg-terminal-card hover:bg-terminal-cardHover border ${k.accent} rounded-xl p-4 transition flex flex-col justify-between group">
+          <div class="flex items-start justify-between">
+            <div>
+              <div class="text-xs font-semibold text-white group-hover:text-blue-400 transition">${k.title}</div>
+              <div class="text-[11px] text-gray-400 mt-0.5">${k.sub}</div>
+            </div>
+            <span class="px-2 py-0.5 rounded text-[10px] bg-gray-800 text-gray-300 border border-gray-700">${k.badge}</span>
+          </div>
+          <div class="flex items-end justify-between mt-4">
+            <div><span class="num text-3xl font-bold text-white">${k.count}</span><span class="text-xs text-gray-400 ml-1">隻</span></div>
+            <span class="text-xs text-blue-400 group-hover:translate-x-0.5 transition">前往篩選 →</span>
+          </div>
+        </div>
+      `).join('');
+
+      // 30D Indices Chart
+      destroyChart('indices30d');
+      const idxData = indices_30d || [];
+      charts.indices30d = new Chart(document.getElementById('indices30dChart'), {
+        type: 'line',
+        data: {
+          labels: idxData.map(d => d.date.slice(5)),
+          datasets: [
+            { label: '恒生指數 (^HSI)', data: idxData.map(d => d.hsi), borderColor: '#60a5fa', backgroundColor: 'rgba(96,165,250,0.08)', yAxisID: 'y', tension: 0.25, pointRadius: 1.5, borderWidth: 2, fill: true },
+            { label: '恒生科指 ETF (3033.HK)', data: idxData.map(d => d.hstech_etf), borderColor: '#c084fc', yAxisID: 'y1', tension: 0.25, pointRadius: 1.5, borderWidth: 2 }
+          ]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          interaction: { mode: 'index', intersect: false },
+          plugins: { legend: { labels: { color: '#9ca3af', font: { size: 11 } } } },
+          scales: {
+            x: { ticks: { color: '#6b7280', maxTicksLimit: 8, font: { size: 10 } }, grid: { color: 'rgba(31,41,55,0.5)' } },
+            y: { position: 'left', ticks: { color: '#60a5fa', font: { size: 10 } }, grid: { color: 'rgba(31,41,55,0.5)' } },
+            y1: { position: 'right', ticks: { color: '#c084fc', font: { size: 10 } }, grid: { drawOnChartArea: false } }
+          }
+        }
+      });
+
+      // 30D Southbound Flow Chart
+      destroyChart('southbound30d');
+      const flowData = southbound_flow_30d || [];
+      const emptyNote = document.getElementById('southboundEmptyNote');
+      if (!flowData.length) {
+        emptyNote.classList.remove('hidden');
+      } else {
+        emptyNote.classList.add('hidden');
+        charts.southbound30d = new Chart(document.getElementById('southbound30dChart'), {
+          type: 'bar',
+          data: {
+            labels: flowData.map(d => d.date.slice(5)),
+            datasets: [{
+              label: '南向淨流入 (億港元)',
+              data: flowData.map(d => d.net_bn_hkd),
+              backgroundColor: flowData.map(d => d.net_bn_hkd >= 0 ? getUpColor() : getDownColor()),
+              borderRadius: 3
+            }]
+          },
+          options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            plugins: { legend: { display: false } },
+            scales: {
+              x: { ticks: { color: '#6b7280', maxTicksLimit: 8, font: { size: 10 } }, grid: { display: false } },
+              y: { ticks: { color: '#9ca3af', font: { size: 10 } }, grid: { color: 'rgba(31,41,55,0.5)' } }
+            }
+          }
+        });
+      }
+
+      // Top 8 Leaders & Top 8 Breakouts
+      const topLeaders = [...stocks].sort((a, b) => (b.minervini_score - a.minervini_score) || (b.rs_rating - a.rs_rating)).slice(0, 8);
+      const topBreakouts = stocks.filter(s => s.vol_breakout).sort((a, b) => b.chg_1d - a.chg_1d).slice(0, 8);
+
+      const renderCompactRow = (s) => `
+        <div onclick="openStockDrawer('${s.code}')" class="cursor-pointer py-2.5 flex items-center justify-between gap-2 hover:bg-gray-800/40 px-2 rounded-lg transition">
+          <div class="flex items-center gap-2.5 min-w-0">
+            <span class="num px-1.5 py-0.5 rounded text-[10px] font-semibold border ${rsBadgeClass(s.rs_rating)} shrink-0">RS ${s.rs_rating}</span>
+            <div class="truncate">
+              <div class="text-xs font-semibold text-white truncate">${s.name} <span class="num text-[11px] text-gray-400 font-normal">${s.code}</span></div>
+              <div class="text-[10px] text-gray-500">${s.sector} · 量比 <span class="num text-gray-300">${fmtNum(s.rvol)}x</span> · Minervini <span class="num text-gray-300">${s.minervini_score}/8</span></div>
+            </div>
+          </div>
+          <div class="text-right shrink-0">
+            <div class="num text-xs font-semibold text-white">${fmtNum(s.price)}</div>
+            <div class="num text-xs font-semibold ${pctClass(s.chg_1d)}">${fmtPct(s.chg_1d)}</div>
+          </div>
+        </div>
+      `;
+
+      document.getElementById('topLeadersList').innerHTML = topLeaders.map(renderCompactRow).join('');
+      document.getElementById('topBreakoutsList').innerHTML = topBreakouts.length
+        ? topBreakouts.map(renderCompactRow).join('')
+        : `<div class="py-8 text-center text-xs text-gray-500">今日暫無符合放量突破條件的股份</div>`;
+    }
+
+    function jumpToScreenerPreset(preset) {
+      appState.preset = preset;
+      document.getElementById('filterSector').value = 'all';
+      document.getElementById('filterStage').value = 'all';
+      document.getElementById('filterSearch').value = '';
+      document.getElementById('filterMinRS').value = '';
+      document.getElementById('filterMinTurnover').value = '';
+      applyScreenerFilters(true);
+      switchTab('screener');
+    }
+
+    // =========================================================================
+    // 7. TAB 2: SCREENER (500+ STOCKS, DEBOUNCED SEARCH, SORT & PAGINATION)
+    // =========================================================================
+    let searchDebounceTimer = null;
+    function onSearchInput() {
+      clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = setTimeout(() => applyScreenerFilters(true), 180);
+    }
+    function onNumericFilterInput() {
+      clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = setTimeout(() => applyScreenerFilters(true), 200);
+    }
+
+    function setScreenerPreset(preset) {
+      appState.preset = preset;
+      applyScreenerFilters(true);
+    }
+
+    function resetScreenerFilters() {
+      appState.preset = 'all';
+      document.getElementById('filterSearch').value = '';
+      document.getElementById('filterSector').value = 'all';
+      document.getElementById('filterStage').value = 'all';
+      document.getElementById('filterMinRS').value = '';
+      document.getElementById('filterMinTurnover').value = '';
+      applyScreenerFilters(true);
+      showToast('已重置所有篩選條件');
+    }
+
+    function applyScreenerFilters(resetPage = false) {
+      if (!appState.data) return;
+      if (resetPage) appState.currentPage = 1;
+
+      const rawQ = (document.getElementById('filterSearch')?.value || '').trim().toLowerCase();
+      const qDigits = rawQ.replace(/^0+/, '').replace(/\.hk$/, '');
+      const sector = document.getElementById('filterSector')?.value || 'all';
+      const stage = document.getElementById('filterStage')?.value || 'all';
+      const minRS = Number(document.getElementById('filterMinRS')?.value || 0);
+      const minTurnover = Number(document.getElementById('filterMinTurnover')?.value || 0);
+
+      let list = appState.data.stocks.filter(s => {
+        if (appState.preset === 'minervini8' && !s.minervini_pass) return false;
+        if (appState.preset === 'minervini6' && s.minervini_score < 6) return false;
+        if (appState.preset === 'breakout' && !s.vol_breakout) return false;
+        if (appState.preset === 'stage2' && s.stage !== 'Stage 2') return false;
+        if (appState.preset === 'rs85' && s.rs_rating < 85) return false;
+        if (appState.preset === 'turnover100' && s.turnover_m_hkd < 100) return false;
+
+        if (sector !== 'all' && s.sector !== sector) return false;
+        if (stage !== 'all' && s.stage !== stage) return false;
+        if (minRS > 0 && s.rs_rating < minRS) return false;
+        if (minTurnover > 0 && s.turnover_m_hkd < minTurnover) return false;
+
+        if (rawQ) {
+          const codeLower = s.code.toLowerCase();
+          const codeNumeric = codeLower.replace(/^0+/, '').replace(/\.hk$/, '');
+          const match = codeLower.includes(rawQ) ||
+                        (qDigits && codeNumeric.includes(qDigits)) ||
+                        s.name.toLowerCase().includes(rawQ) ||
+                        (s.sector && s.sector.toLowerCase().includes(rawQ));
+          if (!match) return false;
+        }
+        return true;
+      });
+
+      const key = appState.sortKey;
+      const dir = appState.sortDir === 'asc' ? 1 : -1;
+      list.sort((a, b) => {
+        const va = a[key] ?? -Infinity;
+        const vb = b[key] ?? -Infinity;
+        if (typeof va === 'string') return va.localeCompare(vb) * dir;
+        return (va - vb) * dir;
+      });
+
+      appState.filteredStocks = list;
+      if (appState.activeTab === 'screener') renderScreenerTable();
+    }
+
+    function sortScreener(key) {
+      if (appState.sortKey === key) {
+        appState.sortDir = appState.sortDir === 'desc' ? 'asc' : 'desc';
+      } else {
+        appState.sortKey = key;
+        appState.sortDir = 'desc';
+      }
+      applyScreenerFilters(false);
+    }
+
+    function changePageSize(val) {
+      appState.pageSize = Number(val);
+      appState.currentPage = 1;
+      renderScreenerTable();
+    }
+
+    function goToPage(p) {
+      const totalPages = Math.max(1, Math.ceil(appState.filteredStocks.length / appState.pageSize));
+      appState.currentPage = Math.min(totalPages, Math.max(1, p));
+      renderScreenerTable();
+    }
+
+    function jumpToPageInput() {
+      const val = Number(document.getElementById('pageJumpInput').value);
+      if (val >= 1) goToPage(val);
+    }
+
+    function renderScreenerTable() {
+      // Update Preset Pills
+      document.querySelectorAll('.preset-btn').forEach(btn => {
+        const active = btn.dataset.preset === appState.preset;
+        btn.className = `preset-btn px-3 py-1.5 rounded-lg text-xs font-medium border transition ${
+          active ? 'bg-blue-600 text-white border-blue-500' : 'bg-[#0b0f19] text-gray-300 border-gray-700 hover:border-gray-500'
+        }`;
+      });
+
+      // Update Sort Indicators
+      document.querySelectorAll('.sort-ind').forEach(el => {
+        if (el.dataset.col === appState.sortKey) {
+          el.textContent = appState.sortDir === 'asc' ? '▲' : '▼';
+          el.className = 'sort-ind text-blue-400 ml-0.5';
+        } else {
+          el.textContent = '';
+          el.className = 'sort-ind';
+        }
+      });
+
+      const list = appState.filteredStocks;
+      const total = list.length;
+      const universeTotal = appState.data?.stocks?.length || 0;
+      const totalPages = Math.max(1, Math.ceil(total / appState.pageSize));
+      if (appState.currentPage > totalPages) appState.currentPage = totalPages;
+
+      const startIdx = (appState.currentPage - 1) * appState.pageSize;
+      const endIdx = Math.min(startIdx + appState.pageSize, total);
+      const pageItems = list.slice(startIdx, endIdx);
+
+      document.getElementById('screenerTopSummary').innerHTML = total > 0
+        ? `顯示第 <strong class="num text-white">${startIdx + 1} - ${endIdx}</strong> 隻，共 <strong class="num text-white">${total}</strong> 隻符合條件（港股通總計 <span class="num">${universeTotal}</span> 隻）`
+        : `共 <strong class="num text-white">0</strong> 隻符合條件（港股通總計 <span class="num">${universeTotal}</span> 隻）`;
+
+      const tbody = document.getElementById('screenerTableBody');
+      if (!pageItems.length) {
+        tbody.innerHTML = `<tr><td colspan="11" class="py-12 text-center text-gray-400">沒有符合條件的港股通股份，請放寬條件或點擊「重置篩選」。</td></tr>`;
+      } else {
+        tbody.innerHTML = pageItems.map(s => {
+          const inWatch = appState.watchlist.includes(s.code);
+          return `
+            <tr onclick="openStockDrawer('${s.code}')" class="hover:bg-gray-800/50 cursor-pointer transition">
+              <td class="py-2.5 px-3 text-center" onclick="event.stopPropagation(); toggleWatchlist('${s.code}')">
+                <button class="text-base ${inWatch ? 'text-amber-400' : 'text-gray-600 hover:text-gray-300'}">${inWatch ? '★' : '☆'}</button>
+              </td>
+              <td class="py-2.5 px-3">
+                <div class="font-semibold text-white">${s.name}</div>
+                <div class="num text-[11px] text-gray-400">${s.code}</div>
+              </td>
+              <td class="py-2.5 px-3 text-gray-300">${s.sector}</td>
+              <td class="py-2.5 px-3 text-right num font-semibold text-white">${fmtNum(s.price)}</td>
+              <td class="py-2.5 px-3 text-right num font-semibold ${pctClass(s.chg_1d)}">${fmtPct(s.chg_1d)}</td>
+              <td class="py-2.5 px-3">
+                <div class="flex items-center gap-2">
+                  <span class="num px-1.5 py-0.5 rounded text-[11px] font-semibold border ${rsBadgeClass(s.rs_rating)} w-8 text-center">${s.rs_rating}</span>
+                  <div class="w-12 h-1.5 bg-gray-800 rounded-full overflow-hidden hidden sm:block">
+                    <div class="h-full bg-blue-500 rounded-full" style="width:${s.rs_rating}%"></div>
+                  </div>
+                </div>
+              </td>
+              <td class="py-2.5 px-3 text-right num ${s.rvol >= 1.5 ? 'text-amber-400 font-semibold' : 'text-gray-300'}">${fmtNum(s.rvol)}x</td>
+              <td class="py-2.5 px-3 text-right num text-gray-200">${Number(s.turnover_m_hkd).toLocaleString('en-US', { maximumFractionDigits: 1 })}</td>
+              <td class="py-2.5 px-3 text-right num text-gray-300">${fmtPct(s.dist_high_pct, false)}</td>
+              <td class="py-2.5 px-3 text-center">
+                <span class="px-2 py-0.5 rounded text-[10px] font-medium ${stageBadgeClass(s.stage)}">${s.stage}</span>
+              </td>
+              <td class="py-2.5 px-3">
+                <div class="flex items-center gap-1.5">
+                  <span class="num px-1.5 py-0.5 rounded text-[10px] font-semibold border ${s.minervini_pass ? 'bg-up-soft text-up' : 'bg-gray-800 text-gray-300 border-gray-700'}">${s.minervini_score}/8</span>
+                  ${s.vol_breakout ? '<span class="px-1.5 py-0.5 rounded text-[10px] bg-purple-500/20 text-purple-300 border border-purple-500/40 font-medium">突破</span>' : ''}
+                </div>
+              </td>
+            </tr>
+          `;
+        }).join('');
+      }
+
+      renderPaginationButtons(appState.currentPage, totalPages);
+    }
+
+    function renderPaginationButtons(curr, total) {
+      const box = document.getElementById('paginationButtons');
+      const btn = (label, page, disabled = false, active = false) => `
+        <button onclick="goToPage(${page})" ${disabled ? 'disabled' : ''}
+          class="px-2.5 py-1 rounded border num transition ${
+            active ? 'bg-blue-600 text-white border-blue-500 font-semibold'
+            : disabled ? 'bg-gray-900 text-gray-600 border-gray-800 cursor-not-allowed'
+            : 'bg-[#0b0f19] text-gray-300 border-gray-700 hover:bg-gray-800'
+          }">${label}</button>
+      `;
+
+      let html = btn('«', 1, curr === 1) + btn('‹', curr - 1, curr === 1);
+      const pages = new Set([1, total, curr, curr - 1, curr + 1].filter(p => p >= 1 && p <= total));
+      const sorted = [...pages].sort((a, b) => a - b);
+
+      let prev = 0;
+      for (const p of sorted) {
+        if (prev && p - prev > 1) html += `<span class="px-1.5 text-gray-500">…</span>`;
+        html += btn(p, p, false, p === curr);
+        prev = p;
+      }
+
+      html += btn('›', curr + 1, curr === total) + btn('»', total, curr === total);
+      box.innerHTML = html;
+      document.getElementById('pageJumpInput').max = total;
+      document.getElementById('pageJumpInput').placeholder = curr;
+    }
+
+    function exportScreenerCSV() {
+      const list = appState.filteredStocks;
+      const headers = ['代碼','名稱','板塊','現價(HK$)','漲跌幅(%)','RS評分','量比(RVOL)','成交額(百萬港元)','距52週高點(%)','距52週低點(%)','階段','Minervini分數','放量突破'];
+      const rows = list.map(s => [
+        s.code, `"${s.name}"`, `"${s.sector}"`, s.price, s.chg_1d, s.rs_rating, s.rvol,
+        s.turnover_m_hkd, s.dist_high_pct, s.dist_low_pct, s.stage, `${s.minervini_score}/8`, s.vol_breakout ? '是' : '否'
+      ]);
+      const csv = '\uFEFF' + [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `HKQuant_GGT_${appState.data?.meta?.trade_date || 'export'}.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast(`已匯出 ${list.length} 隻篩選結果 CSV`);
+    }
+
+    // =========================================================================
+    // 8. TAB 3: BREADTH (市場寬度)
+    // =========================================================================
+    function renderBreadth() {
+      const rows = appState.data.breadth_15d || [];
+      const latest = rows[0] || { up_4pct: 0, down_4pct: 0, ratio_5d: 0, ratio_10d: 0, t2108: 0 };
+
+      document.getElementById('breadthKpiGrid').innerHTML = `
+        <div class="bg-terminal-card border border-terminal-border rounded-xl p-4">
+          <div class="text-[11px] text-gray-400">單日升 ≥4% 家數</div>
+          <div class="num text-2xl font-bold text-up mt-1">${latest.up_4pct}</div>
+          <div class="text-[10px] text-gray-500 mt-1">多頭爆發動能</div>
+        </div>
+        <div class="bg-terminal-card border border-terminal-border rounded-xl p-4">
+          <div class="text-[11px] text-gray-400">單日跌 ≥4% 家數</div>
+          <div class="num text-2xl font-bold text-down mt-1">${latest.down_4pct}</div>
+          <div class="text-[10px] text-gray-500 mt-1">短線拋壓家數</div>
+        </div>
+        <div class="bg-terminal-card border border-terminal-border rounded-xl p-4">
+          <div class="text-[11px] text-gray-400">5日寬度比率 (Ratio 5D)</div>
+          <div class="num text-2xl font-bold ${latest.ratio_5d >= 1.5 ? 'text-up' : latest.ratio_5d < 0.8 ? 'text-down' : 'text-white'} mt-1">${fmtNum(latest.ratio_5d)}x</div>
+          <div class="text-[10px] text-gray-500 mt-1">≥1.8x 強勢 ｜ ≤0.6x 超賣</div>
+        </div>
+        <div class="bg-terminal-card border border-terminal-border rounded-xl p-4">
+          <div class="text-[11px] text-gray-400">10日寬度比率 (Ratio 10D)</div>
+          <div class="num text-2xl font-bold text-white mt-1">${fmtNum(latest.ratio_10d)}x</div>
+          <div class="text-[10px] text-gray-500 mt-1">中期多空平衡</div>
+        </div>
+        <div class="bg-terminal-card border border-terminal-border rounded-xl p-4">
+          <div class="text-[11px] text-gray-400">T2108 (&gt;40MA 比例)</div>
+          <div class="num text-2xl font-bold ${latest.t2108 >= 60 ? 'text-up' : latest.t2108 <= 30 ? 'text-down' : 'text-white'} mt-1">${fmtNum(latest.t2108, 1)}%</div>
+          <div class="w-full h-1.5 bg-gray-800 rounded-full mt-2 overflow-hidden">
+            <div class="h-full bg-blue-500 rounded-full" style="width:${Math.min(100, latest.t2108)}%"></div>
+          </div>
+        </div>
+      `;
+
+      // Chart (chronological order: oldest -> newest)
+      const chrono = [...rows].reverse();
+      destroyChart('breadth15d');
+      charts.breadth15d = new Chart(document.getElementById('breadth15dChart'), {
+        type: 'bar',
+        data: {
+          labels: chrono.map(r => r.date.slice(5)),
+          datasets: [
+            { label: '升 ≥4%', data: chrono.map(r => r.up_4pct), backgroundColor: getUpColor(), yAxisID: 'y', borderRadius: 2 },
+            { label: '跌 ≥4%', data: chrono.map(r => -r.down_4pct), backgroundColor: getDownColor(), yAxisID: 'y', borderRadius: 2 },
+            { type: 'line', label: 'T2108 (%)', data: chrono.map(r => r.t2108), borderColor: '#60a5fa', backgroundColor: '#60a5fa', yAxisID: 'y1', tension: 0.25, borderWidth: 2, pointRadius: 2.5 }
+          ]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          interaction: { mode: 'index', intersect: false },
+          plugins: { legend: { labels: { color: '#9ca3af', font: { size: 11 } } } },
+          scales: {
+            x: { stacked: true, ticks: { color: '#6b7280', font: { size: 10 } }, grid: { display: false } },
+            y: { stacked: true, position: 'left', ticks: { color: '#9ca3af', font: { size: 10 } }, grid: { color: 'rgba(31,41,55,0.5)' } },
+            y1: { position: 'right', min: 0, max: 100, ticks: { color: '#60a5fa', font: { size: 10 }, callback: v => v + '%' }, grid: { drawOnChartArea: false } }
+          }
+        }
+      });
+
+      // Heatmap Table (newest first)
+      document.getElementById('breadthTableBody').innerHTML = rows.map(r => `
+        <tr class="hover:bg-gray-800/40">
+          <td class="py-2.5 px-4 text-left text-gray-200">${r.date}</td>
+          <td class="py-2.5 px-4 ${r.up_4pct >= 80 ? 'bg-up-soft text-up font-bold' : 'text-up'}">${r.up_4pct}</td>
+          <td class="py-2.5 px-4 ${r.down_4pct >= 60 ? 'bg-down-soft text-down font-bold' : 'text-down'}">${r.down_4pct}</td>
+          <td class="py-2.5 px-4 ${r.ratio_5d >= 1.8 ? 'bg-up-soft text-up font-bold' : r.ratio_5d <= 0.6 ? 'bg-down-soft text-down font-bold' : 'text-gray-200'}">${fmtNum(r.ratio_5d)}</td>
+          <td class="py-2.5 px-4 text-gray-300">${fmtNum(r.ratio_10d)}</td>
+          <td class="py-2.5 px-4 ${r.t2108 >= 60 ? 'text-up font-bold' : r.t2108 <= 30 ? 'text-down font-bold' : 'text-white'}">${fmtNum(r.t2108, 1)}%</td>
+        </tr>
+      `).join('');
+    }
+
+    // =========================================================================
+    // 9. TAB 4: RRG (板塊輪動)
+    // =========================================================================
+    function renderRRGTab() {
+      const rrg = appState.data.rrg || [];
+      const clearBtn = document.getElementById('rrgClearHighlightBtn');
+      clearBtn.classList.toggle('hidden', !appState.selectedRRGSector);
+
+      const quadBadge = (q) => {
+        if (q === 'Leading') return '<span class="px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">Leading 領先</span>';
+        if (q === 'Weakening') return '<span class="px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-500/20 text-amber-400 border border-amber-500/30">Weakening 轉弱</span>';
+        if (q === 'Improving') return '<span class="px-2 py-0.5 rounded text-[10px] font-semibold bg-blue-500/20 text-blue-400 border border-blue-500/30">Improving 改善</span>';
+        return '<span class="px-2 py-0.5 rounded text-[10px] font-semibold bg-red-500/20 text-red-400 border border-red-500/30">Lagging 落後</span>';
+      };
+
+      document.getElementById('rrgTableBody').innerHTML = rrg.map(item => {
+        const active = appState.selectedRRGSector === item.sector;
+        const color = SECTOR_COLORS[item.sector] || '#60a5fa';
+        return `
+          <tr onclick="selectRRGSector('${item.sector}')" class="cursor-pointer transition ${active ? 'bg-blue-500/15' : 'hover:bg-gray-800/50'}">
+            <td class="py-2.5 px-3">
+              <div class="flex items-center gap-2">
+                <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:${color}"></span>
+                <span class="font-semibold text-white">${item.sector}</span>
+              </div>
+            </td>
+            <td class="py-2.5 px-3">${quadBadge(item.quadrant)}</td>
+            <td class="py-2.5 px-3 text-right num text-gray-200">${fmtNum(item.rs_ratio)}</td>
+            <td class="py-2.5 px-3 text-right num text-gray-200">${fmtNum(item.rs_momentum)}</td>
+            <td class="py-2.5 px-3 text-right" onclick="event.stopPropagation()">
+              <button onclick="filterScreenerBySector('${item.sector}')" class="px-2 py-1 rounded bg-gray-800 hover:bg-blue-600 text-[10px] text-gray-200 hover:text-white transition whitespace-nowrap">篩選此板塊</button>
+            </td>
+          </tr>
+        `;
+      }).join('');
+
+      drawRRGCanvas();
+    }
+
+    function selectRRGSector(sector) {
+      appState.selectedRRGSector = appState.selectedRRGSector === sector ? null : sector;
+      renderRRGTab();
+    }
+
+    function filterScreenerBySector(sector) {
+      appState.preset = 'all';
+      document.getElementById('filterSector').value = sector;
+      applyScreenerFilters(true);
+      switchTab('screener');
+      showToast(`已篩選板塊：${sector}`);
+    }
+
+    function drawRRGCanvas() {
+      const canvas = document.getElementById('rrgCanvas');
+      if (!canvas || !appState.data) return;
+      const dpr = window.devicePixelRatio || 1;
+      const rect = canvas.parentElement.getBoundingClientRect();
+      const W = Math.max(300, rect.width);
+      const H = Math.max(300, rect.height);
+      canvas.width = W * dpr;
+      canvas.height = H * dpr;
+
+      const ctx = canvas.getContext('2d');
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, W, H);
+
+      const rrg = appState.data.rrg || [];
+      const tailLen = Number(document.getElementById('rrgTailSlider')?.value || 6);
+
+      // Compute dynamic symmetric bounds around (100, 100)
+      let maxDevX = 3.5, maxDevY = 2.5;
+      rrg.forEach(item => {
+        (item.trail || []).slice(-tailLen).forEach(pt => {
+          maxDevX = Math.max(maxDevX, Math.abs(pt.rs_ratio - 100) + 1.0);
+          maxDevY = Math.max(maxDevY, Math.abs(pt.rs_momentum - 100) + 0.8);
+        });
+      });
+
+      const pad = 38;
+      const xPos = v => pad + ((v - (100 - maxDevX)) / (2 * maxDevX)) * (W - pad * 2);
+      const yPos = v => pad + (((100 + maxDevY) - v) / (2 * maxDevY)) * (H - pad * 2);
+      const cx = xPos(100), cy = yPos(100);
+
+      // Shaded Quadrants
+      ctx.fillStyle = 'rgba(16, 185, 129, 0.08)'; ctx.fillRect(cx, pad, W - pad - cx, cy - pad); // Leading
+      ctx.fillStyle = 'rgba(245, 158, 11, 0.08)'; ctx.fillRect(cx, cy, W - pad - cx, H - pad - cy); // Weakening
+      ctx.fillStyle = 'rgba(239, 68, 68, 0.08)';  ctx.fillRect(pad, cy, cx - pad, H - pad - cy); // Lagging
+      ctx.fillStyle = 'rgba(59, 130, 246, 0.08)'; ctx.fillRect(pad, pad, cx - pad, cy - pad); // Improving
+
+      // Axes at (100, 100)
+      ctx.strokeStyle = '#4b5563';
+      ctx.setLineDash([4, 4]);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(pad, cy); ctx.lineTo(W - pad, cy);
+      ctx.moveTo(cx, pad); ctx.lineTo(cx, H - pad);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Quadrant Labels
+      ctx.font = 'bold 11px Inter, Noto Sans TC, sans-serif';
+      ctx.textAlign = 'right';
+      ctx.fillStyle = '#10b981'; ctx.fillText('Leading 領先', W - pad - 8, pad + 18);
+      ctx.fillStyle = '#f59e0b'; ctx.fillText('Weakening 轉弱', W - pad - 8, H - pad - 10);
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#3b82f6'; ctx.fillText('Improving 改善', pad + 8, pad + 18);
+      ctx.fillStyle = '#ef4444'; ctx.fillText('Lagging 落後', pad + 8, H - pad - 10);
+
+      // Draw Sector Trails & Arrowheads
+      rrg.forEach(item => {
+        const pts = (item.trail || []).slice(-tailLen);
+        if (!pts.length) return;
+        const color = SECTOR_COLORS[item.sector] || '#60a5fa';
+        const dimmed = appState.selectedRRGSector && appState.selectedRRGSector !== item.sector;
+
+        ctx.save();
+        ctx.globalAlpha = dimmed ? 0.18 : 1.0;
+
+        // Trail Polyline
+        ctx.strokeStyle = color;
+        ctx.lineWidth = appState.selectedRRGSector === item.sector ? 3 : 2;
+        ctx.beginPath();
+        pts.forEach((p, idx) => {
+          const px = xPos(p.rs_ratio), py = yPos(p.rs_momentum);
+          if (idx === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        });
+        ctx.stroke();
+
+        // Intermediate Nodes
+        pts.slice(0, -1).forEach(p => {
+          ctx.fillStyle = color;
+          ctx.beginPath();
+          ctx.arc(xPos(p.rs_ratio), yPos(p.rs_momentum), 2.8, 0, Math.PI * 2);
+          ctx.fill();
+        });
+
+        // Latest Point + Directional Arrowhead
+        const last = pts[pts.length - 1];
+        const lx = xPos(last.rs_ratio), ly = yPos(last.rs_momentum);
+        if (pts.length >= 2) {
+          const prev = pts[pts.length - 2];
+          const angle = Math.atan2(ly - yPos(prev.rs_momentum), lx - xPos(prev.rs_ratio));
+          ctx.fillStyle = color;
+          ctx.beginPath();
+          ctx.moveTo(lx + Math.cos(angle) * 7, ly + Math.sin(angle) * 7);
+          ctx.lineTo(lx + Math.cos(angle + 2.5) * 7, ly + Math.sin(angle + 2.5) * 7);
+          ctx.lineTo(lx + Math.cos(angle - 2.5) * 7, ly + Math.sin(angle - 2.5) * 7);
+          ctx.closePath();
+          ctx.fill();
+        } else {
+          ctx.fillStyle = color;
+          ctx.beginPath();
+          ctx.arc(lx, ly, 5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // Sector Name Label
+        ctx.fillStyle = '#f3f4f6';
+        ctx.font = '600 11px Inter, Noto Sans TC, sans-serif';
+        ctx.textAlign = lx > W - 110 ? 'right' : 'left';
+        ctx.fillText(item.sector, lx > W - 110 ? lx - 10 : lx + 10, ly + 4);
+        ctx.restore();
+      });
+
+      // Axis Footnote
+      ctx.fillStyle = '#6b7280';
+      ctx.font = '10px JetBrains Mono, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('JdK RS-Ratio (相對強度) →', W / 2, H - 10);
+    }
+
+    // =========================================================================
+    // 10. TAB 5: WATCHLIST & NOTES
+    // =========================================================================
+    function toggleWatchlist(code) {
+      const idx = appState.watchlist.indexOf(code);
+      if (idx >= 0) {
+        appState.watchlist.splice(idx, 1);
+        showToast(`已從自選股移除 ${code}`);
+      } else {
+        appState.watchlist.push(code);
+        showToast(`已加入自選股 ${code}`);
+      }
+      localStorage.setItem('hkquant_watchlist', JSON.stringify(appState.watchlist));
+      document.getElementById('watchlistCountBadge').textContent = appState.watchlist.length;
+
+      if (appState.activeTab === 'screener') renderScreenerTable();
+      if (appState.activeTab === 'watchlist') renderWatchlistTab();
+      if (appState.drawerCode === code) openStockDrawer(code);
+    }
+
+    function saveStockNote(code, text) {
+      appState.notes[code] = text;
+      localStorage.setItem('hkquant_notes', JSON.stringify(appState.notes));
+    }
+
+    function renderWatchlistTab() {
+      const box = document.getElementById('watchlistContainer');
+      const stocksMap = new Map((appState.data?.stocks || []).map(s => [s.code, s]));
+      const items = appState.watchlist.map(code => stocksMap.get(code)).filter(Boolean);
+
+      if (!items.length) {
+        box.innerHTML = `<div class="p-10 text-center text-xs text-gray-400">自選股清單目前為空，請前往「港股通選股器」點擊 ★ 加入股份。</div>`;
+        return;
+      }
+
+      box.innerHTML = items.map(s => `
+        <div class="p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 hover:bg-gray-800/30 transition">
+          <div class="flex items-center gap-3 min-w-[210px] cursor-pointer" onclick="openStockDrawer('${s.code}')">
+            <span class="num px-2 py-1 rounded-md text-xs font-bold border ${rsBadgeClass(s.rs_rating)}">RS ${s.rs_rating}</span>
+            <div>
+              <div class="text-sm font-bold text-white hover:text-blue-400">${s.name} <span class="num text-xs text-gray-400 font-normal">${s.code}</span></div>
+              <div class="text-[11px] text-gray-400">${s.sector} · 現價 <strong class="num text-white">HK$ ${fmtNum(s.price)}</strong> · <span class="num font-semibold ${pctClass(s.chg_1d)}">${fmtPct(s.chg_1d)}</span></div>
+            </div>
+          </div>
+
+          <div class="flex items-center gap-2 flex-1 max-w-xl">
+            <input type="text" value="${(appState.notes[s.code] || '').replace(/"/g, '&quot;')}" oninput="saveStockNote('${s.code}', this.value)"
+              placeholder="輸入買入計劃、止蝕位或催化劑筆記..."
+              class="w-full px-3 py-1.5 rounded-lg bg-[#0b0f19] border border-gray-700 text-xs text-gray-200 focus:outline-none focus:border-blue-500" />
+            <button onclick="openStockDrawer('${s.code}')" class="px-3 py-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 text-xs text-gray-200 shrink-0 transition">60日圖表</button>
+            <button onclick="toggleWatchlist('${s.code}')" class="px-3 py-1.5 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-xs text-red-400 border border-red-500/20 shrink-0 transition">移除</button>
+          </div>
+        </div>
+      `).join('');
+    }
+
+    // =========================================================================
+    // 11. SLIDE-OVER STOCK DETAIL DRAWER (60D CHART + MINERVINI 8-POINT)
+    // =========================================================================
+    function openStockDrawer(code) {
+      const s = appState.data?.stocks?.find(x => x.code === code);
+      if (!s) return;
+      appState.drawerCode = code;
+      const inWatch = appState.watchlist.includes(s.code);
+      const numericCode = String(parseInt(s.code.replace(/\D/g, ''), 10));
+
+      document.getElementById('drawerHeader').innerHTML = `
+        <div>
+          <div class="flex flex-wrap items-center gap-2">
+            <h2 class="text-lg font-bold text-white">${s.name}</h2>
+            <span class="num text-sm text-gray-400">${s.code}</span>
+            <span class="px-2 py-0.5 rounded text-[10px] bg-gray-800 text-gray-300 border border-gray-700">${s.sector}</span>
+            <span class="px-2 py-0.5 rounded text-[10px] font-medium ${stageBadgeClass(s.stage)}">${s.stage}</span>
+          </div>
+          <div class="flex items-center gap-3 mt-1.5">
+            <span class="num text-xl font-bold text-white">HK$ ${fmtNum(s.price)}</span>
+            <span class="num text-sm font-semibold ${pctClass(s.chg_1d)}">${fmtPct(s.chg_1d)}</span>
+            <span class="num px-2 py-0.5 rounded text-xs font-semibold border ${rsBadgeClass(s.rs_rating)}">RS ${s.rs_rating}</span>
+          </div>
+        </div>
+        <div class="flex items-center gap-2 shrink-0">
+          <a href="https://www.tradingview.com/chart/?symbol=HKEX:${numericCode}" target="_blank" rel="noopener noreferrer"
+            class="px-2.5 py-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 text-xs text-blue-400 border border-gray-700 transition">TradingView ↗</a>
+          <button onclick="toggleWatchlist('${s.code}')" class="px-2.5 py-1.5 rounded-lg text-xs font-medium border transition ${inWatch ? 'bg-amber-500/20 text-amber-300 border-amber-500/40' : 'bg-gray-800 text-gray-300 border-gray-700 hover:bg-gray-700'}">
+            ${inWatch ? '★ 已自選' : '☆ 自選'}
+          </button>
+          <button onclick="closeStockDrawer()" class="p-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-400 hover:text-white">✕</button>
+        </div>
+      `;
+
+      const checks = s.minervini_checks || {};
+      document.getElementById('drawerBody').innerHTML = `
+        <!-- 60-Day Interactive Chart -->
+        <div class="bg-[#0b0f19] border border-gray-800 rounded-xl p-4">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <span class="text-xs font-semibold text-white">60 日收市價走勢與均線參考</span>
+            <div class="flex items-center gap-1.5 text-[11px]">
+              <button onclick="toggleDrawerSMA('sma50')" class="px-2 py-0.5 rounded border ${appState.showSMA.sma50 ? 'bg-amber-500/20 text-amber-300 border-amber-500/40' : 'bg-gray-900 text-gray-500 border-gray-700'}">50MA</button>
+              <button onclick="toggleDrawerSMA('sma150')" class="px-2 py-0.5 rounded border ${appState.showSMA.sma150 ? 'bg-blue-500/20 text-blue-300 border-blue-500/40' : 'bg-gray-900 text-gray-500 border-gray-700'}">150MA</button>
+              <button onclick="toggleDrawerSMA('sma200')" class="px-2 py-0.5 rounded border ${appState.showSMA.sma200 ? 'bg-purple-500/20 text-purple-300 border-purple-500/40' : 'bg-gray-900 text-gray-500 border-gray-700'}">200MA</button>
+            </div>
+          </div>
+          <div class="h-56 relative">
+            <canvas id="drawer60dChart"></canvas>
+          </div>
+        </div>
+
+        <!-- Key Quantitative Metrics Grid -->
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+          <div class="p-2.5 rounded-lg bg-[#0b0f19] border border-gray-800"><div class="text-[10px] text-gray-400">RS 相對強度</div><div class="num text-sm font-bold text-white mt-0.5">${s.rs_rating} / 99</div></div>
+          <div class="p-2.5 rounded-lg bg-[#0b0f19] border border-gray-800"><div class="text-[10px] text-gray-400">量比 (RVOL)</div><div class="num text-sm font-bold ${s.rvol >= 1.5 ? 'text-amber-400' : 'text-white'} mt-0.5">${fmtNum(s.rvol)}x</div></div>
+          <div class="p-2.5 rounded-lg bg-[#0b0f19] border border-gray-800"><div class="text-[10px] text-gray-400">當日成交額</div><div class="num text-sm font-bold text-white mt-0.5">${fmtNum(s.turnover_m_hkd, 1)}M</div></div>
+          <div class="p-2.5 rounded-lg bg-[#0b0f19] border border-gray-800"><div class="text-[10px] text-gray-400">距 52 週高點</div><div class="num text-sm font-bold text-gray-200 mt-0.5">${fmtPct(s.dist_high_pct, false)}</div></div>
+          <div class="p-2.5 rounded-lg bg-[#0b0f19] border border-gray-800"><div class="text-[10px] text-gray-400">距 52 週低點</div><div class="num text-sm font-bold text-up mt-0.5">+${fmtNum(s.dist_low_pct, 1)}%</div></div>
+          <div class="p-2.5 rounded-lg bg-[#0b0f19] border border-gray-800"><div class="text-[10px] text-amber-400">SMA 50</div><div class="num text-sm font-semibold text-white mt-0.5">${fmtNum(s.sma50)}</div></div>
+          <div class="p-2.5 rounded-lg bg-[#0b0f19] border border-gray-800"><div class="text-[10px] text-blue-400">SMA 150</div><div class="num text-sm font-semibold text-white mt-0.5">${fmtNum(s.sma150)}</div></div>
+          <div class="p-2.5 rounded-lg bg-[#0b0f19] border border-gray-800"><div class="text-[10px] text-purple-400">SMA 200</div><div class="num text-sm font-semibold text-white mt-0.5">${fmtNum(s.sma200)}</div></div>
+        </div>
+
+        <!-- Minervini 8-Point Checklist -->
+        <div class="bg-[#0b0f19] border border-gray-800 rounded-xl p-4">
+          <div class="flex items-center justify-between mb-3">
+            <h3 class="text-xs font-semibold text-white">Minervini 8 點趨勢模板檢核</h3>
+            <span class="num px-2 py-0.5 rounded text-xs font-bold border ${s.minervini_pass ? 'bg-up-soft text-up' : 'bg-gray-800 text-amber-400 border-gray-700'}">${s.minervini_score} / 8 通過</span>
+          </div>
+          <div class="space-y-1.5 text-xs">
+            ${MINERVINI_LABELS.map(item => {
+              const pass = Boolean(checks[item.key]);
+              return `
+                <div class="flex items-center justify-between py-1.5 border-b border-gray-800/60 last:border-0">
+                  <span class="${pass ? 'text-gray-200' : 'text-gray-500'}">${item.text}</span>
+                  <span class="font-bold ${pass ? 'text-up' : 'text-down'}">${pass ? '✓ 通過' : '✕ 未達'}</span>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </div>
+
+        <!-- Personal Trading Note -->
+        <div class="bg-[#0b0f19] border border-gray-800 rounded-xl p-4">
+          <label class="block text-xs font-semibold text-white mb-2">📝 個人交易筆記 (自動儲存)</label>
+          <textarea rows="3" oninput="saveStockNote('${s.code}', this.value)" placeholder="記錄買入點、止蝕位、業績催化劑..."
+            class="w-full px-3 py-2 rounded-lg bg-[#111827] border border-gray-700 text-xs text-gray-200 focus:outline-none focus:border-blue-500">${(appState.notes[s.code] || '').replace(/</g, '&lt;')}</textarea>
+        </div>
+      `;
+
+      renderDrawerChart(s);
+
+      document.getElementById('drawerBackdrop').classList.remove('hidden');
+      document.getElementById('stockDrawer').classList.remove('translate-x-full');
+    }
+
+    function toggleDrawerSMA(key) {
+      appState.showSMA[key] = !appState.showSMA[key];
+      const s = appState.data?.stocks?.find(x => x.code === appState.drawerCode);
+      if (s) openStockDrawer(s.code);
+    }
+
+    function renderDrawerChart(s) {
+      destroyChart('drawer60d');
+      const canvas = document.getElementById('drawer60dChart');
+      if (!canvas) return;
+
+      const hist = s.history_60d || [];
+      const labels = hist.map((_, i) => `D-${hist.length - 1 - i}`);
+      const isUp = hist.length >= 2 ? hist[hist.length - 1] >= hist[0] : s.chg_1d >= 0;
+      const lineColor = isUp ? getUpColor() : getDownColor();
+
+      const ctx = canvas.getContext('2d');
+      const grad = ctx.createLinearGradient(0, 0, 0, 220);
+      grad.addColorStop(0, isUp ? (appState.cnColors ? 'rgba(239,68,68,0.28)' : 'rgba(16,185,129,0.28)') : (appState.cnColors ? 'rgba(16,185,129,0.28)' : 'rgba(239,68,68,0.28)'));
+      grad.addColorStop(1, 'rgba(11,15,25,0)');
+
+      const datasets = [{
+        label: `${s.name} 收市價`,
+        data: hist,
+        borderColor: lineColor,
+        backgroundColor: grad,
+        fill: true,
+        tension: 0.2,
+        pointRadius: 0,
+        pointHoverRadius: 4,
+        borderWidth: 2
+      }];
+
+      if (appState.showSMA.sma50 && s.sma50) {
+        datasets.push({ label: `50MA (${s.sma50})`, data: Array(hist.length).fill(s.sma50), borderColor: '#f59e0b', borderDash: [5, 4], borderWidth: 1.4, pointRadius: 0 });
+      }
+      if (appState.showSMA.sma150 && s.sma150) {
+        datasets.push({ label: `150MA (${s.sma150})`, data: Array(hist.length).fill(s.sma150), borderColor: '#3b82f6', borderDash: [5, 4], borderWidth: 1.4, pointRadius: 0 });
+      }
+      if (appState.showSMA.sma200 && s.sma200) {
+        datasets.push({ label: `200MA (${s.sma200})`, data: Array(hist.length).fill(s.sma200), borderColor: '#a855f7', borderDash: [5, 4], borderWidth: 1.4, pointRadius: 0 });
+      }
+
+      charts.drawer60d = new Chart(ctx, {
+        type: 'line',
+        data: { labels, datasets },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          interaction: { mode: 'index', intersect: false },
+          plugins: { legend: { labels: { color: '#9ca3af', font: { size: 10 }, boxWidth: 12 } } },
+          scales: {
+            x: { ticks: { color: '#6b7280', maxTicksLimit: 6, font: { size: 10 } }, grid: { display: false } },
+            y: { ticks: { color: '#9ca3af', font: { size: 10 } }, grid: { color: 'rgba(31,41,55,0.5)' } }
+          }
+        }
+      });
+    }
+
+    function closeStockDrawer() {
+      document.getElementById('stockDrawer').classList.add('translate-x-full');
+      document.getElementById('drawerBackdrop').classList.add('hidden');
+      appState.drawerCode = null;
+      destroyChart('drawer60d');
+    }
+
+    // Close drawer with Escape key & redraw RRG on resize
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && appState.drawerCode) closeStockDrawer();
+    });
+    window.addEventListener('resize', () => {
+      if (appState.activeTab === 'rrg') drawRRGCanvas();
+    });
+
+    // =========================================================================
+    // 12. BOOTSTRAP
+    // =========================================================================
+    document.addEventListener('DOMContentLoaded', () => {
+      applyColorModeUI();
+      switchTab('overview');
+      loadInitialData();
+    });
+  </script>
+</body>
+</html>
