@@ -1,8 +1,11 @@
-name: Daily HK GGT Screener Update (16:30 HKT)
+name: Daily HK GGT Screener Update
 
 on:
   schedule:
-    - cron: '30 8 * * 1-5'
+    # 主要排程：HKT 16:35（UTC 08:35），避開 16:30整點 GitHub 排程尖峰並等收市盤後競價完成
+    - cron: '35 8 * * 1-5'
+    # 備援排程：HKT 17:45（UTC 09:45），防止第一次排程被 GitHub 跳過或部分數據源延遲更新
+    - cron: '45 9 * * 1-5'
   workflow_dispatch:
     inputs:
       force_run:
@@ -13,9 +16,15 @@ on:
 permissions:
   contents: write
 
+# 防止兩次排程或手動觸發同時執行造成 git push 衝突
+concurrency:
+  group: hk-ggt-screener-update
+  cancel-in-progress: false
+
 jobs:
   update-data:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -31,6 +40,7 @@ jobs:
 
       - name: Fetch HK GGT & Compute Screener JSON
         env:
+          # 手動觸發預設 true；排程觸發預設 false（尊重腳本內的港股交易日曆檢查）
           FORCE_RUN: ${{ inputs.force_run || 'false' }}
         run: python scripts/build_hk_ggt_data.py
 
@@ -45,5 +55,6 @@ jobs:
           else
             TZ='Asia/Hong_Kong' DATE_STR=$(date +'%Y-%m-%d %H:%M HKT')
             git commit -m "chore: update HK GGT screener data ($DATE_STR)"
+            git pull --rebase origin main
             git push
           fi
